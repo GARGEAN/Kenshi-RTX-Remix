@@ -108,10 +108,6 @@ namespace dxvk {
     static void IncrementReflexFrameId();
 
     void EndFrame(const Rc<DxvkImage>& backbuffer, VkExtent2D remixViewportExtent = { 0u, 0u });
-    // Queue the same final-image capture used by the Remix developer window.
-    // The swapchain WndProc uses this for Print Screen after consuming the key
-    // before it reaches the vanilla game.
-    void RequestScreenshot();
     // Queue one full internal RTX diagnostic capture. Unlike the normal
     // screenshot, this is consumed only at Kenshi's verified scene boundary.
     void RequestKenshiDebugScreenshot();
@@ -646,7 +642,8 @@ namespace dxvk {
     Future<GeometryHashes> ComputeGeometryHashes(const RasterGeometry& geo,
                                                  uint32_t vertexCount,
                                                  uint32_t hashStartVertex,
-                                                 uint32_t hashVertexCount) const;
+                                                 uint32_t hashVertexCount,
+                                                 bool hashPositionShadow = false) const;
     void ClearMaterialTextures(LegacyMaterialData& mat) const;
     void FillMaterialData(LegacyMaterialData& mat,
                           XXH64_hash_t primaryTextureHashOverride = 0) const;

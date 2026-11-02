@@ -87,7 +87,10 @@ public:
 
   void prepareSceneData(Rc<DxvkContext> ctx, CameraManager const& cameraManager);
 
-  void addGameLight(Dx11LightType type, const RtLight& light, float kenshiCullRadius = 0.0f);
+  // kenshiOrigin: the game's own light position, used with kenshiCullRadius for
+  // lifetime and culling even when a V849 profile moved the light itself.
+  void addGameLight(Dx11LightType type, const RtLight& light, float kenshiCullRadius = 0.0f,
+                    const Vector3& kenshiOrigin = Vector3());
   RtLight* addLight(const RtLight& light, const RtLightAntiCullingType antiCullingType);
   RtLight* addLight(const RtLight& light, const DrawCallState& drawCallState, const RtLightAntiCullingType antiCullingType);
 

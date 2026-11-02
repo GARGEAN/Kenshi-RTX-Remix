@@ -321,6 +321,11 @@ struct RaytraceGeometry {
   // Used to avoid redundant recomputation on subsequent frames for static geometry.
   bool smoothNormalsApplied = false;
 
+  // V841: identity of the static vertex data (everything but skinned positions and
+  // normals) each history buffer last received in full; 0 = unknown. A skinned
+  // pose-only update reuses it and lets skinning rewrite positions and normals.
+  XXH64_hash_t historyStaticKey[2] = { 0, 0 };
+
   bool usesIndices() const { 
     return indexBuffer.defined();
   }
@@ -719,6 +724,9 @@ struct DrawCallState {
   DrawCallState() = default;
   DrawCallState(const DrawCallState& _input) = default;
   DrawCallState& operator=(const DrawCallState& drawCallState) = default;
+  // V857: declared explicitly, since the user-declared copy operations above suppress the implicit move ones.
+  DrawCallState(DrawCallState&& _input) = default;
+  DrawCallState& operator=(DrawCallState&& drawCallState) = default;
 
   // Note: This uses the original material for the hash, not the replaced material
   const XXH64_hash_t getHash(const HashRule& rule) const {

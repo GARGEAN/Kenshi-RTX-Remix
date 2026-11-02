@@ -554,7 +554,29 @@ namespace dxvk {
   void OpacityMicromapManager::onDestroy() {
   }
 
-  OmmRequest::OmmRequest(const RtInstance& _instance, const InstanceManager& instanceManager, uint32_t _quadSliceIndex)
+  // V813: material content hashes can be zero for unrelated game textures.
+  // Keep live resource/view identity in the in-memory key only. Portable OMM
+  // keys below still use verified texture content and view/sampler metadata.
+  static uint64_t ommOpacityTextureIdentity(const RtInstance& instance,
+                                           const std::vector<TextureRef>& textures) {
+    uint64_t identities[4] = {};
+    const uint32_t indices[2] = {
+      instance.getOmmOpacityTextureIndex(),
+      instance.getMaterialType() == MaterialDataType::RayPortal
+        ? instance.getSecondaryOpacityTextureIndex() : kSurfaceMaterialInvalidTextureIndex
+    };
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (indices[i] >= textures.size() || !textures[indices[i]].isValid()) continue;
+      const auto& texture = textures[indices[i]];
+      identities[i * 2] = texture.getUniqueKey();
+      // The cookie also distinguishes reused Vulkan handles and distinct views.
+      if (const auto* view = texture.getImageView()) identities[i * 2 + 1] = view->cookie();
+    }
+    return XXH3_64bits(identities, sizeof(identities));
+  }
+
+  OmmRequest::OmmRequest(const RtInstance& _instance, const InstanceManager& instanceManager,
+                         const std::vector<TextureRef>& textures, uint32_t _quadSliceIndex)
     : instance(_instance)
     , quadSliceIndex(_quadSliceIndex) {
 
@@ -563,6 +585,7 @@ namespace dxvk {
     // Fill material properties
     {
       hashSourceData.materialHash = instance.getMaterialHash();
+      hashSourceData.opacityTextureIdentity = ommOpacityTextureIdentity(instance, textures);
       hashSourceData.alphaState = instance.surface.alphaState;
       hashSourceData.colorSource = instance.surface.colorSource;
       hashSourceData.alphaSource = instance.surface.alphaSource;
@@ -1389,6 +1412,13 @@ namespace dxvk {
   }
 
   bool OpacityMicromapManager::calculateInstanceUsesOpacityMicromap(const RtInstance& instance) {
+    // V813: pure additive particles (beams, lightning, rain, etc.) retain their
+    // normal shader evaluation; do not turn their emission into a baked cutout.
+    if (instance.surface.alphaState.isParticle &&
+        instance.surface.alphaState.blendType == BlendType::kEmissive) {
+      return false;
+    }
+
     // A separate alpha input alone is exact for non-blended cutouts, whose
     // opacity calculation ignores RGB. Other contracts must not bake an
     // approximation using the opacity texture's RGB as the material colour.
@@ -1701,6 +1731,7 @@ namespace dxvk {
 
     const bool usesSplitBillboardOMM = usesSplitBillboardOpacityMicromap(instance);
     const uint32_t numOmmRequests = std::max(usesSplitBillboardOMM ? instance.getBillboardCount() : 1u, 1u);
+    const auto& textures = m_device->getCommon()->getTextureManager().getTextureTable();
     ommRequests.reserve(numOmmRequests);
     XXH64_hash_t ommSrcHash;  // Compound hash for the instance
 
@@ -1714,7 +1745,7 @@ namespace dxvk {
       ommSrcHashes.reserve(numOmmRequests);
 
       for (uint32_t i = 0; i < instance.getBillboardCount(); i++) {
-        OmmRequest ommRequest(instance, instanceManager, i);
+        OmmRequest ommRequest(instance, instanceManager, textures, i);
 
         // Only track unique omm requests
         if (std::find(ommSrcHashes.begin(), ommSrcHashes.end(), ommRequest.ommSrcHash) == ommSrcHashes.end()) {
@@ -1726,7 +1757,7 @@ namespace dxvk {
       ommSrcHash = XXH3_64bits_withSeed(ommSrcHashes.data(), ommSrcHashes.size() * sizeof(ommSrcHashes[0]), kEmptyHash);
 
     } else {
-      ommRequests.emplace_back(instance, instanceManager);
+      ommRequests.emplace_back(instance, instanceManager, textures);
       ommSrcHash = ommRequests[0].ommSrcHash;
     }
 
@@ -2013,7 +2044,8 @@ namespace dxvk {
       return ready;
     }
     for (uint32_t i = 0; i < instance.getBillboardCount(); ++i)
-      if (m_newlyReadySources.count(OmmRequest(instance, instanceManager, i).ommSrcHash)) {
+      if (m_newlyReadySources.count(OmmRequest(instance, instanceManager,
+          m_device->getCommon()->getTextureManager().getTextureTable(), i).ommSrcHash)) {
         ++s_ommReuseStats.targetedBuckets;
         return true;
       }
@@ -2072,7 +2104,8 @@ namespace dxvk {
     // ToDo: avoid fixing up the index here
     billboardIndex =
       usesSplitBillboardOpacityMicromap(instance) ? billboardIndex : OmmRequest::kInvalidIndex;
-    const OmmRequest ommRequest(instance, instanceManager, billboardIndex);
+    const OmmRequest ommRequest(instance, instanceManager,
+      m_device->getCommon()->getTextureManager().getTextureTable(), billboardIndex);
 
     auto ommCacheItemIter = m_ommCache.find(ommRequest.ommSrcHash);
 

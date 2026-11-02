@@ -102,6 +102,21 @@ struct RtEyeParams {
   Vector3 eyeUpV = Vector3{ 0, 1, 0 };
 };
 
+// DX11_V829_KENSHI_WETNESS_FAMILIES: which wetness rule the game's own pixel
+// shader applies to a draw, classified from its reflection in d3d11_rtx.cpp.
+// Surface flags0 bits 6..8; the values must match KENSHI_WET_MODE_* in
+// opaque_surface_material_interaction.slangh.
+enum class KenshiWetMode : uint8_t {
+  None = 0,    // no makeWet: triplanar ore/rock, water, distant towns, sky
+  Global = 1,  // `wetness` read: objects and terrain (the pre-V829 behaviour)
+  Dry = 2,     // `wetness` declared but unused: objects.hlsl INTERIOR
+  Entity = 3,  // per-entity wet.x, absorbance 1 - 2*gloss: skin.hlsl, creature.hlsl
+  Grass = 4,   // grass_fs: fixed absorbance 0.9, gloss written x 0.6
+  // DX11_V830: character.hlsl - per-entity wet.x, absorbance
+  // (1 - 2*gloss) * (clothing*0.8 + 0.2). The only Entity family without glossMult.
+  EntityCharacter = 5,
+};
+
 struct RtSurface {
   RtSurface() {
   }
@@ -129,6 +144,10 @@ struct RtSurface {
     // Building under construction. On the surface, not the material: the opaque material's uint16 `flags`
     // is full (bits 2-15), and a flag past it is silently dropped. flags0 bits 6-15 remain free.
     flags0 |= kenshiConstruction ? (1 << 5) : 0;
+    // DX11_V829: the Kenshi wetness rule, bits 6..8.
+    flags0 |= (static_cast<uint16_t>(kenshiWetMode) & 0x7u) << 6;
+    // DX11_V830: the entity's own wetness, 0..127 = 0..1, bits 9..15.
+    flags0 |= (static_cast<uint16_t>(kenshiEntityWetness) & 0x7fu) << 9;
     writeGPUHelper(data, offset, flags0);
 
     const uint16_t packedHash =
@@ -396,6 +415,10 @@ struct RtSurface {
   bool kenshiDistantTown = false;
   // Under-construction scaffold contract; flags0 bit 5 (see the flags0 write above).
   bool kenshiConstruction = false;
+  // DX11_V829: wetness rule; flags0 bits 6..8.
+  KenshiWetMode kenshiWetMode = KenshiWetMode::Global;
+  // DX11_V830: per-entity wetness for the Entity modes, 0..127; flags0 bits 9..15.
+  uint8_t kenshiEntityWetness = 0;
   bool colorTextureIsSrgb = false;
   bool emissiveTextureIsSrgb = false;
   bool isMotionBlurMaskOut = false;
@@ -2159,6 +2182,11 @@ struct LegacyMaterialData {
   bool colorTextureIsSrgb = false;
   // The native distant-town PS receives IA COLOR0 through TEXCOORD1.
   bool kenshiDistantTown = false;
+  // DX11_V829: set per draw in SubmitDraw from the pixel shader's reflection.
+  KenshiWetMode kenshiWetMode = KenshiWetMode::Global;
+  // DX11_V830: the entity's own wetness (VS `waterLine.z` x the Wetness gain),
+  // quantised 0..127. Per draw, like the mode; a ramp, so it rides the surface.
+  uint8_t kenshiEntityWetness = 0;
   // Constant-color materials: shaders with no material texture samplers carry their
   // color in shader constant registers. Captured at draw time so the legacy->opaque
   // conversion can use it as the albedo constant instead of rendering white.

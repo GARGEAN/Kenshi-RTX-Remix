@@ -320,10 +320,23 @@ public:
   uint32_t m_kenshiInteriorVolumeCount = 0u;
   static void getKenshiWater(KenshiWaterParams& params);
 
+  // V826: native ambient map and its camera-relative UV transform.
+  static void registerKenshiBiomeMap(const TextureRef& texture, const Vector4& transform);
+  void prepareKenshiBiomeMap();
+  void setKenshiBiomeMapArgs(RaytraceArgs& args) const;
+  Vector4 m_kenshiBiomeMapTransform = {};
+  uint32_t m_kenshiBiomeMapTextureIndex = kSurfaceMaterialInvalidTextureIndex;
+  uint32_t m_kenshiBiomeMapSamplerIndex = kSurfaceMaterialInvalidTextureIndex;
+  float m_kenshiBiomeMapMip = 0.0f;
+
   static void registerKenshiWetness(float wetness, float waterHeight);
   static void getKenshiWetness(float& wetness, float& waterHeight);
-  // Kenshi's biome dust: colour plus the complete dustAmount vector. The shader family selects .x or .y
-  // as strength; .z is the slope bias. Global, same transport as wetness.
+  // DX11_V829: terrain `absorbance[2]` (8 floats), published like wetness.
+  static void registerKenshiTerrainAbsorbance(const float absorbance[8]);
+  static void getKenshiTerrainAbsorbance(float absorbance[8]);
+  // DX11_V557/V573: Kenshi's biome dust - colour plus the complete dustAmount
+  // vector. The shader family selects either .x or .y as strength; .z is the
+  // slope bias. Global, same transport as wetness.
   static void registerKenshiDust(const Vector3& colour, float amountX, float amountY, float amountZ);
   static void getKenshiDust(Vector3& colour, float& amountX, float& amountY, float& amountZ);
   static void registerKenshiTerrainBiomeSets(

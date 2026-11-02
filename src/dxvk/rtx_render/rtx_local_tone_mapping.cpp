@@ -36,6 +36,18 @@
 #include <rtx_shaders/final_combine.h>
 #include "rtx_imgui.h"
 #include "rtx/utility/debug_view_indices.h"
+#include "rtx_plus_tonemap.h"
+#include "rtx_plus_tonemap_options.h"
+#include "dxvk_limits.h"
+#include <algorithm>
+#include <cstddef>
+
+static_assert(sizeof(FinalCombineArgs) == 112, "Local final combine CPU/GPU layout changed");
+static_assert(sizeof(FinalCombineArgs) <= dxvk::MaxPushConstantSize);
+static_assert(offsetof(FinalCombineArgs, lottesParams) == 64);
+static_assert(offsetof(FinalCombineArgs, lottesColorBalance) == 80);
+static_assert(offsetof(FinalCombineArgs, lottesMidOut) == 92);
+static_assert(offsetof(FinalCombineArgs, lottesExposure) == 96);
 
 namespace dxvk {
   // Defined within an unnamed namespace to ensure unique definition across binary
@@ -133,7 +145,16 @@ namespace dxvk {
     RemixGui::DragInt("Display Mip", &displayMipObject(), 0.06f, 0, 16);
     RemixGui::Checkbox("Boost Local Contrast", &boostLocalContrastObject());
     RemixGui::Checkbox("Use Gaussian Kernel", &useGaussianObject());
-    RemixGui::Checkbox("Finalize With ACES", &finalizeWithACESObject());
+    RemixGui::Checkbox("Finalize With Tone Curve", &finalizeWithACESObject());
+    if (finalizeWithACES()) {
+      ImGui::Indent();
+      RemixGui::Combo("Final Tone Curve", &RtxLocalTonemapFinish::finalCurveObject(), "ACES\0Lottes\0\0");
+      if (RtxLocalTonemapFinish::finalCurve() == 1) {
+        RemixGui::DragFloat("Lottes Exposure (EV)", &RtxLocalTonemapFinish::lottesExposureBiasObject(), 0.05f, -4.f, 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        showPlusLottesFinishSettings();
+      }
+      ImGui::Unindent();
+    }
     RemixGui::DragFloat("Exposure Level", &exposureObject(), 0.01f, 0.f, 1000.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
     RemixGui::DragFloat("Shadow Level", &shadowsObject(), 0.01f, -10.f, 10.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
     RemixGui::DragFloat("Highlight Level", &highlightsObject(), 0.01f, -10.f, 10.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
@@ -278,6 +299,20 @@ namespace dxvk {
       pushArgs.performSRGBConversion = performSRGBConversion;
       pushArgs.finalizeWithACES = finalizeWithACES();
       pushArgs.useLegacyACES = RtxOptions::useLegacyACES();
+      pushArgs.finalCurve = RtxLocalTonemapFinish::finalCurve() == 1 ? 1 : 0;
+      if (pushArgs.finalCurve == 1) {
+        // Same parameters and guard as the Remix Plus Lottes operator.
+        pushArgs.lottesParams = vec4(RtxPlusLottes::hdrMax(), RtxPlusLottes::contrast(),
+                                     RtxPlusLottes::shoulder(), RtxPlusLottes::midIn());
+        pushArgs.lottesParams.x = std::max(pushArgs.lottesParams.x, pushArgs.lottesParams.w + 0.0001f);
+        pushArgs.lottesMidOut = RtxPlusLottes::midOut();
+        pushArgs.lottesExposure = exp2f(RtxLocalTonemapFinish::lottesExposureBias());
+        pushArgs.lottesColorGrading = RtxPlusTonemapSettings::colorGradingEnabled();
+        const Vector3 balance = RtxPlusTonemapSettings::colorBalance();
+        pushArgs.lottesColorBalance = vec3(balance.x, balance.y, balance.z);
+        pushArgs.lottesContrast = RtxPlusTonemapSettings::contrast();
+        pushArgs.lottesSaturation = RtxPlusTonemapSettings::saturation();
+      }
       switch (ditherMode()) {
       case DitherMode::None: pushArgs.ditherMode = ditherModeNone; break;
       case DitherMode::Spatial: pushArgs.ditherMode = ditherModeSpatialOnly; break;

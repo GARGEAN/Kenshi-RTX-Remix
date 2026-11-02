@@ -21,6 +21,8 @@
 */
 #pragma once
 
+#include "rtx/utility/kenshi_biome.slangh"
+
 #ifndef ENABLE_SPHERE_LIGHTS
 #define ENABLE_SPHERE_LIGHTS 1
 #endif
@@ -117,9 +119,8 @@ LightSample decodedPolymorphicLightSampleArea(
 
 #if ENABLE_DISTANT_LIGHTS
     case uint(lightTypeDistant):
-      const DistantLight distantLight = distantLightCreate(decodedPolymorphicLight);
-
-      return distantLightSampleArea(distantLight, sampleCoordinates, viewSurfaceInteraction);
+      return distantLightSampleArea(distantLightCreate(kenshiBiomeLight(
+        decodedPolymorphicLight, viewSurfaceInteraction.position)), sampleCoordinates, viewSurfaceInteraction);
 #endif
 
     default:
@@ -172,9 +173,8 @@ LightSample decodedPolymorphicLightSampleArea(
 
 #if ENABLE_DISTANT_LIGHTS
     case uint(lightTypeDistant):
-      const DistantLight distantLight = distantLightCreate(decodedPolymorphicLight);
-
-      return distantLightSampleArea(distantLight, sampleCoordinates, volumeInteraction);
+      return distantLightSampleArea(distantLightCreate(kenshiBiomeLight(
+        decodedPolymorphicLight, volumeInteraction.position)), sampleCoordinates, volumeInteraction);
 #endif
 
     default:
@@ -228,9 +228,8 @@ float decodedPolymorphicLightCalcWeight(
 
 #if ENABLE_DISTANT_LIGHTS
     case uint(lightTypeDistant):
-      const DistantLight distantLight = distantLightCreate(decodedPolymorphicLight);
-
-      return distantLightCalcWeight(distantLight, viewSurfaceInteraction);
+      return distantLightCalcWeight(distantLightCreate(kenshiBiomeLight(
+        decodedPolymorphicLight, viewSurfaceInteraction.position)), viewSurfaceInteraction);
 #endif
 
     default:
@@ -274,9 +273,8 @@ float decodedPolymorphicLightCalcWeight(
 
 #if ENABLE_DISTANT_LIGHTS
     case uint(lightTypeDistant):
-      const DistantLight distantLight = distantLightCreate(decodedPolymorphicLight);
-
-      return distantLightCalcWeight(distantLight, volumeInteraction);
+      return distantLightCalcWeight(distantLightCreate(kenshiBiomeLight(
+        decodedPolymorphicLight, volumeInteraction.position)), volumeInteraction);
 #endif
 
     default:

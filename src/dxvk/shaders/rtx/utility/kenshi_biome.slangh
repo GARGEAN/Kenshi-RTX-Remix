@@ -1,0 +1,36 @@
+#pragma once
+
+#include "rtx/concept/camera/camera.slangh"
+
+// A disabled or unavailable biome map leaves lighting neutral.
+bool kenshiHasSpatialBiome()
+{
+  return cb.kenshiBiomeMapTextureIndex != 0xffffu
+      && cb.kenshiBiomeMapSamplerIndex != 0xffffu;
+}
+
+float4 kenshiSampleBiome(float3 position)
+{
+  // Native worldSize.zw already contains the camera translation. Apply only
+  // the shaded point's displacement from that camera, including after rebases.
+  const float2 relativeXZ = (position - cameraGetWorldPosition(cb.camera)).xz;
+  const float2 uv = relativeXZ * float2(cb.kenshiBiomeMapScaleX, cb.kenshiBiomeMapScaleZ)
+                  + float2(cb.kenshiBiomeMapCameraU, cb.kenshiBiomeMapCameraV);
+  return textures[cb.kenshiBiomeMapTextureIndex].SampleLevel(
+    samplers[cb.kenshiBiomeMapSamplerIndex], uv, cb.kenshiBiomeMapMip);
+}
+
+float3 kenshiBiomeAmbient(float3 position)
+{
+  if (kenshiHasSpatialBiome())
+    return kenshiSampleBiome(position).rgb;
+  return float3(1.0f, 1.0f, 1.0f);
+}
+
+DecodedPolymorphicLight kenshiBiomeLight(DecodedPolymorphicLight light, float3 position)
+{
+  if (cb.kenshiBiomeSunEnabled != 0 && kenshiHasSpatialBiome()
+      && (light.data3.w & LIGHT_FLAG_KENSHI_BIOME_SUN) != 0)
+    light.radiance *= kenshiSampleBiome(position).a;
+  return light;
+}

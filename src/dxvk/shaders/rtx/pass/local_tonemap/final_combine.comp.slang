@@ -107,7 +107,10 @@ void main(uint2 threadId : SV_DispatchThreadID)
   vec3 texelFinal = originalColor.xyz * finalMultiplier;
   if (cb.finalizeWithACES)
   {
-    texelFinal = ACESFilm(texelFinal, cb.useLegacyACES);
+    if (cb.finalCurve == 1)
+      texelFinal = localLottesFinish(texelFinal, cb);
+    else
+      texelFinal = ACESFilm(texelFinal, cb.useLegacyACES);
   }
   if (cb.performSRGBConversion)
   {

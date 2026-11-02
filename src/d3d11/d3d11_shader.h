@@ -207,8 +207,10 @@ namespace dxvk {
       return m_buffer;
     }
 
-    std::string GetName() const {
-      return m_shader->debugName();
+    // V861: DxvkShader::debugName() formats the shader key's SHA-1 on every call, and the capture layer compares
+    // shader names on most draws. The name is fixed once the shader is compiled, so it is kept from construction.
+    const std::string& GetName() const {
+      return m_name;
     }
 
     // DX11_V277_REAL_SHADER_MODEL: the actual shader model parsed from the
@@ -403,6 +405,7 @@ namespace dxvk {
 
     Rc<DxvkShader> m_shader;
     Rc<DxvkBuffer> m_buffer;
+    std::string    m_name;
 
     // DX11_V277_REAL_SHADER_MODEL: the version token parsed from each DXBC
     // container overwrites these. The fallback is the highest model D3D11 can

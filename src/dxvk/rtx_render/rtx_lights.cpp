@@ -664,7 +664,8 @@ void RtDiskLight::updateCachedHash() {
 
 RtCylinderLight::RtCylinderLight(
   const Vector3& position, float radius, const Vector3& axis, float axisLength,
-  const Vector3& radiance, float volumetricRadianceScale)
+  const Vector3& radiance, float volumetricRadianceScale,
+  const XXH64_hash_t forceHash)
   : m_position(position)
   , m_radius(radius)
   , m_axis(axis)
@@ -675,7 +676,11 @@ RtCylinderLight::RtCylinderLight(
 
   m_volumetricRadianceScale = adjustVolumetricRadianceScale(m_volumetricRadianceScale);
 
+  if (forceHash == kEmptyHash) {
   updateCachedHash();
+  } else {
+    m_cachedHash = forceHash;
+  }
 }
 
 std::optional<RtCylinderLight> RtCylinderLight::tryCreate(
@@ -977,6 +982,7 @@ RtLight::RtLight(const RtLight& light) {
 void RtLight::copyFrom(const RtLight& light) {
   isStaticCount = light.isStaticCount;
   isDynamic = light.isDynamic;
+  atmosphereCloudShadowed = light.atmosphereCloudShadowed;
   m_type = light.m_type;
   
   // Copy only the active union member based on the light type

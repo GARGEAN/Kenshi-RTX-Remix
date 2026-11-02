@@ -560,29 +560,75 @@ float kenshiTerrainSlopeBand(float slope, float minSlope, float maxSlope, float 
   return risingSmooth * fallingSmooth;
 }
 
-// Kenshi's weather wetness, transcribed from the terrain and object pixel shaders:
+// DX11_V540_KENSHI_WETNESS: the game's weather wetness, transcribed from the
+// terrain and object pixel shaders (they agree instruction for instruction
+// apart from the response term):
+//
 //   submerged = saturate((waterHeightRel - worldY + 2) * 0.5)
 //   w         = min(submerged + wetness, 1)
 //   wetSpec   = min(2*pow(max(w - 0.15a, 0), 4a+1) * min((1-submerged)*100, 1), 1)
 //   darkening = min((1 - 1/(w+0.7))*a + submerged*0.2, 0.4)
 //   gloss'    = lerp(gloss, 0.5, wetSpec)
 //   albedo   *= 1 - 0.5*darkening
-// The `(1-submerged)*100` term kills the highlight once a surface is under the water. The response `a`
-// differs by family: objects use `(1-metal)(1-gloss)`, terrain `1 + absorbance - gloss` from an
-// authored per-layer array. The object form is used for both (exact for objects; terrain differs only
-// by absorbance).
-float kenshiWetnessSpecular(float gloss, float metal, float worldY, out float albedoScale)
+//
+// The `(1-submerged)*100` term kills the highlight once a surface is actually
+// UNDER the water rather than beside it.
+//
+// The response term `a` differs by family: objects compute `(1-metal)(1-gloss)`,
+// terrain uses `1 + absorbance - gloss` from an authored per-layer `absorbance`
+// array. This uses the object form for both, which is exact for objects and
+// differs for terrain only by that absorbance - eight more floats per terrain
+// record for a term that is zero on any material that does not soak. Revisit
+// if wet ground reads wrong next to wet props.
+//
+// DX11_V829_KENSHI_WETNESS_FAMILIES: that revisit. The caller now supplies the
+// response term, the amount and the water edge, because Kenshi's families
+// differ in all three (Kenshi Base/data/materials/deferred/*.hlsl):
+//
+//   objects   a = (1 - gloss)(1 - metal)        amount = wetness   edge 0.5
+//   INTERIOR  same a                            amount = 0         edge 0.5
+//   terrain   a = 1 - gloss + absorbance        amount = wetness   edge 2.0
+//   grass     a = 0.9, written gloss x 0.6      amount = wetness   edge 0.5
+//   triplanar, water, distant town: no makeWet at all
+//
+// Terrain's absorbance is authored per layer (0.2-0.55 in all 15 vanilla
+// biomes). Without it every wet terrain layer converged on gloss 0.5 at the
+// game's real peak wetness, which is ~1.0 rather than V545's 0.644.
+//
+// And one deliberate divergence: the game pulls gloss TOWARD 0.5 from both
+// sides, so a glossy surface gets duller in the rain. In raster that is hidden
+// for skinned items and creatures, whose absorbance (1 - 2*gloss) goes
+// negative and pins them at ~0.5 even when dry; here their full dry gloss
+// survives, and lowering it in rain read as fogging. Wetness may now only
+// RAISE gloss (user decision, 2026-10-11).
+float kenshiWetnessSpecular(float gloss, float a, float amount, float waterEdge,
+                            float worldY, out float albedoScale)
 {
   albedoScale = 1.0f;
 
-  // No early-out on a dry frame: Kenshi calls makeWet unconditionally from all six deferred shaders, and
-  // `darken` = (1 - 1/(wet + 0.7)) * absorbance is negative for wet < 0.3 (clamped only from above), so
-  // the game's dry state brightens by up to 1 + 0.214 * absorbance. An early-out would make 1.0 a state
-  // the game never produces and turn the continuous term into a step, flickering every surface as the
-  // harvested wetness crosses zero.
-  const float a = (1.0f - saturate(metal)) * (1.0f - saturate(gloss));
-  const float submerged = saturate((cb.kenshiWaterHeight - worldY + 2.0f) * 0.5f);
-  const float w = min(submerged + cb.kenshiWetness, 1.0f);
+  // DX11_V753: no early-out on a dry frame.
+  //
+  // Kenshi calls makeWet UNCONDITIONALLY from all six deferred shaders
+  // (objects, terrain, character, creature, foliage, skin) - there is no
+  // "skip when dry" branch anywhere in the game. `darken` is
+  // (1 - 1/(wet + 0.7)) * absorbance, which is NEGATIVE for wet < 0.3 and is
+  // clamped only from above, so Kenshi's dry state is a BRIGHTENING of up to
+  // 1 + 0.214 * absorbance, not 1.0.
+  //
+  // Returning early made 1.0 a state the game never produces, and turned the
+  // continuous wetness term into a binary one: the harvested value legitimately
+  // visits zero (measured: a run ramping 0 -> 0.40 -> 0.00066), and each
+  // crossing stepped every surface's albedo between 1.0 and ~1.18. Measured as
+  // a uniform 0.818x two-level flicker on all path-traced surfaces, on every
+  // light, absent from the rasterised sky matte, and immune to the denoiser,
+  // exposure, RTXDI and ReSTIR GI. V752 removed the intra-frame last-writer-wins
+  // race behind it, but that disagreement was only 0.0375 vs 0.0400 - worth
+  // 0.2%. This branch was the amplifier.
+  //
+  // Evaluating unconditionally makes the response continuous: the same 0 vs
+  // 0.0375 swing is now 1.214 vs 1.178, a 3% residual instead of 18%.
+  const float submerged = saturate((cb.kenshiWaterHeight - worldY + waterEdge) / waterEdge);
+  const float w = min(submerged + amount, 1.0f);
 
   const float wetSpec = min(2.0f
     * pow(max(w - 0.15f * a, 0.0f), 4.0f * a + 1.0f)
@@ -591,16 +637,56 @@ float kenshiWetnessSpecular(float gloss, float metal, float worldY, out float al
   const float darkening = min((1.0f - 1.0f / (w + 0.7f)) * a + submerged * 0.2f, 0.4f);
   albedoScale = 1.0f - 0.5f * darkening;
 
-  return lerp(gloss, 0.5f, wetSpec);
+  // DX11_V829: never below the dry gloss - see the note above.
+  return max(gloss, lerp(gloss, 0.5f, wetSpec));
 }
 
-// Kenshi's gloss -> Remix's perceptual roughness. Kenshi maps gloss twice, inconsistently:
+// DX11_V829: per-draw wetness rule, surface flags0 bits 6..8. Classified on the
+// CPU from the draw's own pixel-shader reflection; must match KenshiWetMode in
+// rtx_materials.h.
+static const uint KENSHI_WET_MODE_NONE = 0u;   // no makeWet in the game shader
+static const uint KENSHI_WET_MODE_GLOBAL = 1u; // `wetness` read and used
+static const uint KENSHI_WET_MODE_DRY = 2u;    // `wetness` declared unused: INTERIOR
+static const uint KENSHI_WET_MODE_ENTITY = 3u; // per-entity wet.x: skin, creature
+static const uint KENSHI_WET_MODE_GRASS = 4u;  // grass_fs
+static const uint KENSHI_WET_MODE_ENTITY_CHARACTER = 5u; // per-entity wet.x: character.hlsl
+
+// DX11_V829_KENSHI_PSR_FLOOR: the lowest perceptual roughness Kenshi-derived
+// gloss may produce. Remix replaces the primary surface with its reflection
+// (PSRR) when roughness^2 < 0.001 on a surface with no diffuse lobe - a black
+// or fully metallic mirror, which is exactly what the Crater crystals and the
+// iron nodes are at gloss ~1. A replaced pixel whose reflection escapes to the
+// sky is recorded as SKY, and the fog and raster layers composited by depth
+// then show straight through the object. Under ReSTIR GI that decision reads
+// roughness back from an R8_UNORM target, so the floor must survive 8-bit
+// storage under either rounding: 0.036 -> 9/255 -> 0.00125. Kenshi itself never
+// draws a perfect mirror either: its direct-light GGX alpha bottoms out at 0.01.
+static const float kKenshiMinPerceptualRoughness = 0.036f;
+
+// DX11_V537: Kenshi's gloss -> Remix's perceptual roughness.
+//
+// Kenshi's deferred lighting maps gloss to sharpness TWICE, and the two do not
+// agree with each other:
+//
 //   direct light   GGX alpha = 1 - 0.99 * gloss
 //                  (`mad r1.w, -r6.w, l(0.99), l(1.0)` feeding the NDF)
 //   environment    specularityCube mip = (1 - gloss) * 7
 //                  (`add r2.w, -r6.w, l(1.0)` / `mul r2.w, r2.w, l(7.0)`)
-// The environment reflection is what gives Kenshi's shiny materials their look, and a prefiltered
-// 8-mip cube's mip is linear in perceptual roughness, so perceptualRoughness = 1 - gloss.
+//
+// V533 took the first, being the one that is unambiguously a GGX alpha, and it
+// is wrong for what a surface actually LOOKS like. The visible character of
+// Kenshi's shiny materials is the environment reflection, not the analytic
+// highlight, and its mapping is far more compressive: gloss 1.0 and gloss 0.8
+// are 0 and 1.4 mips apart - visually near-identical - while their alphas differ
+// twentyfold. Measured on the game's iron and copper nodes, whose gloss maps
+// peak at ~1.0 and ~0.8 and which look the same in raster.
+//
+// A prefiltered cube's mip is linear in PERCEPTUAL roughness by construction,
+// and this one has 8 mips, so mip = (1 - gloss) * 7 says
+// perceptualRoughness = 1 - gloss. That is the mapping used here.
+//
+// Note this is what V531 used before V533 "corrected" it - the original guess
+// happened to match the term that governs the look.
 float kenshiGlossToPerceptualRoughness(float gloss)
 {
   return saturate(1.0f - saturate(gloss));
@@ -1291,7 +1377,7 @@ vec3 kenshiTerrainComposite(
   KenshiTerrainArgs args, uint16_t mapSamplerIndex,
   inout SurfaceInteraction surfaceInteraction,
   vec2 detailBase, vec3 tint, float tintAlpha, float cameraDistance,
-  out vec3 encodedNormal, out bool normalLoaded, out float gloss)
+  out vec3 encodedNormal, out bool normalLoaded, out float gloss, out float absorbance)
 {
   vec4 overlay = vec4(0.0f, 0.0f, 0.0f, 0.0f);
   vec4 overlaySample;
@@ -1324,6 +1410,11 @@ vec3 kenshiTerrainComposite(
       surfaceInteraction.textureGradientY * args.detailScale * args.layerScale0);
   vec3 result = layer0.rgb * tint;
   gloss = layer0.a * tintAlpha;
+  // DX11_V829: terrainfp4.hlsl blends `absorbance[2]` with the same weights in
+  // the same order as the layers: [0].x base, [0].w map.r, [0].y slope band x,
+  // [1].x map.b, [1].y map.a (roads), [0].z cliff band. Read live off the
+  // terrain pixel shader; zero until one has been seen.
+  absorbance = cb.kenshiTerrainAbsorbance0;
   encodedNormal = kenshiTerrainSampleNormal(
     kenshiTerrainNormalTexture(args, 0u), samplerIndex, surfaceInteraction,
     detailBase * args.layerScale0,
@@ -1341,6 +1432,7 @@ vec3 kenshiTerrainComposite(
     result = lerp(result, layer3.rgb * kenshiTerrainTint(tint, args.overlayMult.y), weight3);
     gloss = lerp(gloss,
       layer3.a * kenshiTerrainTintAlpha(tintAlpha, args.overlayMult.y), weight3);
+    absorbance = lerp(absorbance, cb.kenshiTerrainAbsorbance3, weight3);
     if (normalLoaded)
     {
       const vec3 layer3Normal = kenshiTerrainSampleNormal(
@@ -1361,6 +1453,7 @@ vec3 kenshiTerrainComposite(
       surfaceInteraction.textureGradientY * args.detailScale * args.layerScale1);
     result = lerp(result, layer1.rgb * tint, weight1);
     gloss = lerp(gloss, layer1.a * tintAlpha, weight1);
+    absorbance = lerp(absorbance, cb.kenshiTerrainAbsorbance1, weight1);
     if (normalLoaded)
     {
       const vec3 layer1Normal = kenshiTerrainSampleNormal(
@@ -1382,6 +1475,7 @@ vec3 kenshiTerrainComposite(
     result = lerp(result, layer4.rgb * kenshiTerrainTint(tint, args.overlayMult.z), overlay.z);
     gloss = lerp(gloss,
       layer4.a * kenshiTerrainTintAlpha(tintAlpha, args.overlayMult.z), overlay.z);
+    absorbance = lerp(absorbance, cb.kenshiTerrainAbsorbance4, overlay.z);
     if (normalLoaded)
     {
       const vec3 layer4Normal = kenshiTerrainSampleNormal(
@@ -1413,6 +1507,7 @@ vec3 kenshiTerrainComposite(
       surfaceInteraction.textureGradientX * args.detailScale * args.layerScale5,
       surfaceInteraction.textureGradientY * args.detailScale * args.layerScale5);
     result = lerp(result, layer5.rgb * kenshiTerrainTint(tint, args.overlayMult.w), overlay.w);
+    absorbance = lerp(absorbance, cb.kenshiTerrainAbsorbance5, overlay.w);
     if (normalLoaded)
     {
       const vec3 layer5Normal = kenshiTerrainSampleNormal(
@@ -1482,6 +1577,7 @@ vec3 kenshiTerrainComposite(
       cliff.rgb * kenshiTerrainTint(tint, args.overlayMult.x), weight2);
     gloss = lerp(gloss,
       cliff.a * kenshiTerrainTintAlpha(tintAlpha, args.overlayMult.x), weight2);
+    absorbance = lerp(absorbance, cb.kenshiTerrainAbsorbance2, weight2);
     if (normalLoaded)
     {
       const vec3 geometricNormal = normalize(nativeNormal);
@@ -1848,6 +1944,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   bool kenshiTerrainBlended = false;
   bool kenshiTerrainNormalLoaded = false;
   float kenshiTerrainGloss = 0.0f;
+  float kenshiTerrainAbsorbance = 0.0f;
   bool kenshiTerrainGlossLoaded = false;
   const uint kenshiTerrainPrimarySet = uint(opaqueSurfaceMaterial.secondaryTextureIndex);
   uint kenshiTerrainShadingMode = cb.opaqueMaterialArgs.pad0;
@@ -1898,7 +1995,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
         terrainArgs, opaqueSurfaceMaterial.samplerIndex,
         surfaceInteraction, detailBase, tint, tintAlpha,
         length(surfaceInteraction.position - cameraGetWorldPosition(cb.camera)),
-        kenshiTerrainEncodedNormal, kenshiTerrainNormalLoaded, kenshiTerrainGloss);
+        kenshiTerrainEncodedNormal, kenshiTerrainNormalLoaded, kenshiTerrainGloss,
+        kenshiTerrainAbsorbance);
       // Only the full composite produces a gloss; the reduced secondary-ray
       // modes sample none of the layers it is blended from.
       kenshiTerrainGlossLoaded = true;
@@ -2573,12 +2671,20 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   const float kenshiObjectGlossMultiplier =
     float(cb.opaqueMaterialArgs.pad1 >> 16u) * (4.0f / 65535.0f);
 
-  // Terrain: blend toward the gloss-derived roughness (kenshiGlossToPerceptualRoughness) by the strength
-  // option.
+  // DX11_V533: the exact curve, corrected from V531's guess. Kenshi's deferred
+  // pass shades GGX with `alpha = 1 - 0.99 * gloss` (`mad r1.w, -r6.w,
+  // l(0.99), l(1.0)` feeding the NDF), and Remix's
+  // perceptualRoughnessToRoughness is square(), so perceptual = sqrt(alpha).
+  // V531 used `1 - gloss`, which squares to alpha = (1-gloss)^2 - roughly half
+  // the roughness Kenshi asks for, i.e. visibly too shiny.
+  // DX11_V829: set wherever roughness comes from Kenshi's own gloss, which is
+  // what the PSR floor below applies to.
+  bool kenshiGlossDriven = false;
   if (kenshiTerrainGlossLoaded && kenshiTerrainGlossStrength > 0.0f)
   {
     roughness = lerp(roughness, kenshiGlossToPerceptualRoughness(kenshiTerrainGloss),
                      kenshiTerrainGlossStrength);
+    kenshiGlossDriven = true;
   }
 
   // The same value stored differently: on these materials the diffuse alpha is gloss (the flag is set
@@ -2591,20 +2697,28 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     const float kenshiObjectGloss = albedoOpacitySample.a
       * opaqueSurfaceMaterial.roughnessConstant * kenshiObjectGlossMultiplier;
     roughness = kenshiGlossToPerceptualRoughness(kenshiObjectGloss);
+    kenshiGlossDriven = true;
   }
 
   if (surface.kenshiDistantTown && kenshiObjectGlossMultiplier > 0.0f)
+  {
     roughness = kenshiGlossToPerceptualRoughness(
       (1.0f - saturate(surfaceInteraction.vertexColor.a)) * kenshiObjectGlossMultiplier);
+    kenshiGlossDriven = true;
+  }
 
-  // Characters have their own gloss and need no glossMult (their shader declares none). The value is the
-  // coverage-blended diffuse alpha computed with the clothing layer above, through the same curve.
+  // DX11_V556: characters have their own gloss and it needs no `glossMult` -
+  // the character shader declares none, which is exactly why V533's path never
+  // reached them and they rendered with no gloss at all. The value is the
+  // coverage-blended diffuse alpha computed with the clothing layer above, so
+  // skin and clothing each get their own, with the same curve V537 uses.
   if (kenshiVestGlossValid && cb.kenshiCharacterGloss > 0.0f)
   {
     // Hair and beard are rougher than the skin under them, by the game's own factor, applied to the gloss
     // (before the curve) as the game does.
     roughness = kenshiGlossToPerceptualRoughness(
       saturate(kenshiVestGloss * cb.kenshiCharacterGloss * kenshiHairGlossAttenuation));
+    kenshiGlossDriven = true;
   }
 
   // Kenshi's raster has no PBR, so blood would otherwise inherit skin roughness. Blended by the same
@@ -2618,13 +2732,52 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // unconditionally, matching Kenshi (see kenshiWetnessSpecular). This also reaches USD replacements
   // (the wetness scalar is global) - deliberate: a replaced surface standing in the rain should be wet.
   float kenshiWetAlbedoScale = 1.0f;
+  const uint kenshiWetMode = surface.kenshiWetMode;
+  if (kenshiWetMode != KENSHI_WET_MODE_NONE)
   {
     const float kenshiCurrentGloss = saturate(1.0f - roughness);
     const float kenshiCurrentMetal =
       metallicLoaded ? metallicSample.x : opaqueSurfaceMaterial.metallicConstant;
-    const float wetGloss = kenshiWetnessSpecular(
-      kenshiCurrentGloss, kenshiCurrentMetal, surfaceInteraction.position.y,
-      kenshiWetAlbedoScale);
+    const bool kenshiWetTerrain = kenshiTerrainBlended && kenshiTerrainGlossLoaded;
+    float kenshiAbsorb = (1.0f - saturate(kenshiCurrentMetal)) * (1.0f - kenshiCurrentGloss);
+    if (kenshiWetTerrain)
+      kenshiAbsorb = 1.0f - kenshiCurrentGloss + kenshiTerrainAbsorbance;
+    if (kenshiWetMode == KENSHI_WET_MODE_GRASS)
+      kenshiAbsorb = 0.9f;
+    // DX11_V830_KENSHI_ENTITY_WETNESS: characters, skinned items and creatures
+    // are wet by their OWN state, the vertex shader's
+    //   wet.x = max(waterLine.z, saturate(waterLine.x - position.y) * waterLine.y)
+    // with `waterLine` an Ogre per-entity custom param. Measured (V829 telemetry,
+    // 2026-10-11): it reaches 0.4 within two seconds of rain starting while the
+    // weather scalar is 0.08, sits at 1.0 in heavy rain while that is 0.83-0.91,
+    // and is 0 for sheltered entities. The CPU reads .z per draw and scales it by
+    // the Wetness gain; the wading term (.x/.y, in bind-pose vertex Y) is not
+    // reproduced - the world-space `submerged` term covers standing in water.
+    //
+    // Their absorbance is the game's too: 1 - 2*gloss (skin.hlsl, creature.hlsl),
+    // times (clothing*0.8 + 0.2) on character bodies - where clothing is the vest
+    // coverage; the skin-tone mask that also feeds it is not carried. Negative
+    // above gloss 0.5 in the game, which pins those surfaces at 0.5 even dry; with
+    // gloss never lowered that region is a no-op, so it is clamped at zero, which
+    // also keeps pow() away from a zero base with a non-positive exponent.
+    const bool kenshiWetEntity = kenshiWetMode == KENSHI_WET_MODE_ENTITY
+                              || kenshiWetMode == KENSHI_WET_MODE_ENTITY_CHARACTER;
+    if (kenshiWetEntity)
+    {
+      kenshiAbsorb = max(1.0f - 2.0f * kenshiCurrentGloss, 0.0f);
+      if (kenshiWetMode == KENSHI_WET_MODE_ENTITY_CHARACTER)
+        kenshiAbsorb *= kenshiVestCoverage * 0.8f + 0.2f;
+    }
+    const float kenshiWetAmount =
+      kenshiWetMode == KENSHI_WET_MODE_DRY ? 0.0f
+      : (kenshiWetEntity ? surface.kenshiEntityWetness : cb.kenshiWetness);
+    const float kenshiWaterEdge = kenshiWetTerrain ? 2.0f : 0.5f;
+    float wetGloss = kenshiWetnessSpecular(
+      kenshiCurrentGloss, kenshiAbsorb, kenshiWetAmount, kenshiWaterEdge,
+      surfaceInteraction.position.y, kenshiWetAlbedoScale);
+    // grass_fs writes `diffuse.a * 0.6` AFTER makeWet.
+    if (kenshiWetMode == KENSHI_WET_MODE_GRASS)
+      wetGloss *= 0.6f;
     roughness = kenshiGlossToPerceptualRoughness(wetGloss);
   }
 
@@ -2632,6 +2785,10 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // beside the albedo assignment because the wetness term is computed with the
   // roughness, and albedo is not consumed until albedoToAdjustedAlbedo below.
   albedo *= kenshiWetAlbedoScale;
+
+  // DX11_V829_KENSHI_PSR_FLOOR: see kKenshiMinPerceptualRoughness.
+  if (kenshiGlossDriven)
+    roughness = max(roughness, kKenshiMinPerceptualRoughness);
 
   // Load Metallic
 

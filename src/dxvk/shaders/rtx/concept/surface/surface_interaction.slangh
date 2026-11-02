@@ -139,7 +139,8 @@ void computeAnisotropicEllipseAxes(
 
 // Surface Interaction Functions
 
-bool isSurfaceClipped(Surface surface, MinimalSurfaceInteraction surfaceInteraction)
+// Whether the surface is culled at a world position, by the interior cull or its clip plane.
+bool isSurfaceClippedAt(Surface surface, float3 clipPosition)
 {
   if (!surface.isClipPlaneEnabled)
   {
@@ -161,13 +162,24 @@ bool isSurfaceClipped(Surface surface, MinimalSurfaceInteraction surfaceInteract
 
   if (cb.kenshiInteriorClipCount != 0)
   {
-    // Containment against the shell's own triangles; each record's oriented box is only a broad-phase
-    // reject. Exact triangles are small (5-25 KB) and have no resolution error, whereas walls are mostly
-    // tilted and few shells are convex, so a sampled field would be large and inaccurate.
-    // The test is a signed vertical crossing count (winding number) against the triangles binned under the
-    // point, typically about four. Signed rather than parity because real shells are not perfectly
-    // watertight, and a signed count degrades gracefully where parity flips.
-    const float3 clipWorldPosition = surfaceInteraction.position;
+    // DX11_V650_KENSHI_INTERIOR_SHELL. Containment against the shell's OWN
+    // triangles. The oriented box that V636-V649 used is retained only as the
+    // broad-phase reject inside each record.
+    //
+    // Why exact rather than a sampled field: measured across the 32 readable
+    // mask shells, only 2 are convex, one carries 872 distinct planes (a dome),
+    // and the median wall sits 3.6 degrees off vertical with roughly 5% of wall
+    // area actually vertical. Voxels, a height-span field and an SDF all cost
+    // half a cell of error on surfaces that are overwhelmingly tilted, and cost
+    // megabytes per shell; the triangles cost 5-25 KB and have no error and no
+    // resolution parameter.
+    //
+    // The test is a signed vertical crossing count - the winding number of the
+    // point - against only the triangles binned under it, typically about four.
+    // Signed rather than parity because chapter 09 measured 3 boundary and 3
+    // non-manifold edges on a real shell: these are not perfectly watertight,
+    // and a signed count degrades gracefully where parity flips.
+    const float3 clipWorldPosition = clipPosition;
     const uint clipVolumeCount = min(cb.kenshiInteriorClipCount, 4u);
     const uint4 clipOffsets = kenshiInteriorVolumeBuffer[1];
 
@@ -248,9 +260,14 @@ bool isSurfaceClipped(Surface surface, MinimalSurfaceInteraction surfaceInteract
     return false;
   }
 
-  const float clipDistance = dot(surface.clipPlane.xyz, surfaceInteraction.position) + surface.clipPlane.w;
+  const float clipDistance = dot(surface.clipPlane.xyz, clipPosition) + surface.clipPlane.w;
 
   return clipDistance < 0.0;
+}
+
+bool isSurfaceClipped(Surface surface, MinimalSurfaceInteraction surfaceInteraction)
+{
+  return isSurfaceClippedAt(surface, surfaceInteraction.position);
 }
 
 // <0, 1> -> <-0.5, 0.5>

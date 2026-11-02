@@ -1,4 +1,5 @@
 #include "../../util/util_kenshi_telemetry.h"
+#include "../../util/util_kenshi_vram_census.h"
 /*
 * Copyright (c) 2022-2023, NVIDIA CORPORATION. All rights reserved.
 *
@@ -35,6 +36,7 @@
 #include "rtx_accel_manager.h"
 #include "../../util/util_kenshi_fault.h"
 #include "../../util/util_kenshi_terrain_profile.h"
+#include "../../util/util_kenshi_terrain_probe.h"
 #include "rtx_point_instancer_system.h"
 
 #include "../d3d11/d3d11_state.h"
@@ -143,6 +145,7 @@ namespace dxvk {
 
   void AccelManager::clear() {
     m_blasPool.clear();
+    m_activeDynamicBlases.clear();
 
     // Invalidate incremental rebuild cache
     m_cachedBuckets.clear();
@@ -193,6 +196,85 @@ namespace dxvk {
       }
       ++i;
     }
+  }
+  
+  // V853: measure existing copies; do not change their allocation or use.
+  static void logGeometrySharing(DrawCallCache& drawCalls, uint32_t frame) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto native = vram_census::snapshot();
+    std::unordered_map<const void*, vram_census::Native> sources;
+    for (const auto& row : native) if (!row.image) sources.emplace(row.backend, row);
+    struct Copy { uint64_t bytes = 0; uint32_t reasons = 0; bool needsVersioning = false; };
+    std::unordered_map<const DxvkBuffer*, Copy> vertices, indices;
+    auto add = [](auto& copies, const Rc<DxvkBuffer>& buffer, uint32_t reasons, bool versioning) {
+      if (buffer == nullptr) return;
+      auto& row = copies[buffer.ptr()];
+      row.bytes = buffer->info().size;
+      row.reasons |= reasons; row.needsVersioning |= versioning;
+    };
+    // Rejection bits: dynamic/history=1, conversion=2, non-native=4,
+    // writable/shared policy=8, incomplete span=16. DEFAULT is a candidate
+    // only with future versioning; IMMUTABLE still needs backing ownership
+    // and RT synchronization. No number here promises immediate savings.
+    auto policy = [&](const RasterBuffer& buffer, uint32_t count, bool& versioning) -> uint32_t {
+      if (!buffer.defined()) return 0;
+      const auto found = sources.find(buffer.buffer().ptr());
+      if (found == sources.end()) return 4;
+      const auto& row = found->second;
+      const bool immutable = row.usage == D3D11_USAGE_IMMUTABLE;
+      versioning |= !immutable;
+      if ((!immutable && row.usage != D3D11_USAGE_DEFAULT) || row.cpu
+       || (row.bind & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))
+       || (row.misc & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
+                    | D3D11_RESOURCE_MISC_SHARED_NTHANDLE))) return 8;
+      if (!buffer.stride() || uint64_t(count) * buffer.stride() > buffer.length()) return 16;
+      return 0;
+    };
+    for (const auto& entry : drawCalls.getEntries()) {
+      const auto& geo = entry.second;
+      const auto& input = geo.input.getGeometryData();
+      const auto& output = geo.modifiedGeometryData;
+      uint32_t reasons = 0;
+      bool versioning = false;
+      if (geo.input.getSkinningState().numBones || input.numBonesPerVertex
+       || input.postVsCaptureIdentity || input.hasPostVsPositionHashSeed
+       || input.postVsCapturedPositionsDynamic || output.historyBuffer[1] != nullptr)
+        reasons |= 1;
+      if (!input.positionBuffer.defined() || !input.areFormatsGpuFriendly()
+       || input.postVsPositionIsHomogeneousClip || output.smoothNormalsApplied
+       || geo.input.getCategoryFlags().test(InstanceCategories::SmoothNormals)) reasons |= 2;
+      for (const auto* buffer : { &input.positionBuffer, &input.normalBuffer,
+          &input.texcoordBuffer, &input.color0Buffer })
+        reasons |= policy(*buffer, input.vertexCount, versioning);
+      add(vertices, output.historyBuffer[0], reasons, versioning);
+      add(vertices, output.historyBuffer[1], reasons | 1u, versioning);
+      bool indexVersioning = false;
+      const uint32_t indexReasons = !input.indexBuffer.defined() || !input.isTopologyRaytraceReady()
+        ? 2u : policy(input.indexBuffer, input.indexCount, indexVersioning);
+      add(indices, output.indexCacheBuffer, indexReasons, indexVersioning);
+    }
+    auto emit = [&](const auto& copies, const char* kind) {
+      struct Total { uint64_t bytes = 0; uint32_t count = 0; };
+      Total totals[32][2] {};
+      for (const auto& entry : copies) {
+        const auto& row = entry.second;
+        auto& total = totals[row.reasons][row.needsVersioning ? 1 : 0];
+        total.bytes += row.bytes; ++total.count;
+      }
+      for (uint32_t reason = 0; reason < 32; ++reason)
+        for (uint32_t version = 0; version < 2; ++version) {
+          const auto& total = totals[reason][version];
+          if (total.count) KENSHI_DIAGNOSTIC_INFO(str::format("[GeometrySharing V853] frame=", frame,
+            " kind=", kind, " rejectMask=", reason, " needsVersioning=", version,
+            " objects=", total.count, " copyKiB=", total.bytes >> 10));
+        }
+    };
+    KENSHI_DIAGNOSTIC_INFO(str::format("[GeometrySharing V853] frame=", frame,
+      " candidateMask=0 rejectBits=1:dynamicHistory,2:conversion,4:nonNative,8:writePolicy,16:span",
+      " deduplicated=1 backingLifetimeAndBarriersStillRequired=1"));
+    emit(vertices, "vertex"); emit(indices, "index");
+    KENSHI_DIAGNOSTIC_INFO(str::format("[GeometrySharing V853] frame=", frame, " sampleUs=",
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
   }
   
   void AccelManager::logMemoryOwnership(DrawCallCache& drawCalls, const char* reason, bool force) {
@@ -315,6 +397,32 @@ namespace dxvk {
     m_device->getCommon()->memoryManager().logMemoryOwnership(frame, reason);
     KENSHI_DIAGNOSTIC_INFO(str::format("[VramOwnership V777] frame=", frame, " reason=", reason,
       " sampleUs=", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+
+    // V852: one full census per new GiB of driver-reported VRAM from 9 GiB, so
+    // the peak is captured by name with no continuous cost.
+    static uint64_t nextCensusMiB = 9u << 10;
+    const auto& memoryProps = m_device->adapter()->memoryProperties();
+    const auto heapInfo = m_device->adapter()->getMemoryHeapInfo();
+    uint64_t driverUsedMiB = 0;
+    for (uint32_t heap = 0; heap < memoryProps.memoryHeapCount; ++heap) {
+      if (memoryProps.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+        driverUsedMiB += heapInfo.heaps[heap].memoryAllocated >> 20;
+    }
+    const bool newPeak = driverUsedMiB >= nextCensusMiB;
+    if (newPeak) {
+      nextCensusMiB = (driverUsedMiB / 1024u + 1u) * 1024u;
+      KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " reason=", reason,
+        " driverUsedMiB=", driverUsedMiB));
+      GpuMemoryTracker::logCensus(frame);
+      m_device->getCommon()->memoryManager().logChunkClasses(frame);
+    }
+    static auto lastSharing = start;
+    static uint32_t sharingSamples = 0;
+    if (sharingSamples < 32 && (newPeak || start - lastSharing >= std::chrono::seconds(60))) {
+      lastSharing = start; ++sharingSamples;
+      logGeometrySharing(drawCalls, frame);
+      vram_census::registry().requested.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   PooledBlas::PooledBlas() {
@@ -712,6 +820,24 @@ namespace dxvk {
 
       if (sceneUnchanged && !m_ommBindPending && !m_reorderedSurfaces.empty()) {
         m_sceneUnchangedThisFrame = true;
+        if (terrain_probe::active(currentFrame)) {
+          // Final TLAS entries persist on this path. Join by BLAS reference;
+          // merged bucket membership still comes from the cached surface list.
+          for (uint32_t t = 0; t < Tlas::Count; ++t) for (const auto& vk : m_mergedInstances[t]) {
+            for (const auto& bucket : m_cachedBuckets) {
+              if (bucket.assignedBlas == nullptr || bucket.assignedBlas->accelerationStructureReference != vk.accelerationStructureReference) continue;
+              for (uint32_t i = 0; i < bucket.surfaces.size(); ++i)
+                terrain_probe::route(currentFrame, bucket.surfaces[i]->getId(), vk, "unchanged-merged", t == Tlas::Unordered, i);
+            }
+            const uint32_t surfaceIndex = uint32_t(vk.instanceCustomIndex) & uint32_t(CUSTOM_INDEX_SURFACE_MASK);
+            if (surfaceIndex < m_reorderedSurfaces.size()) {
+              const auto* surface = m_reorderedSurfaces[surfaceIndex];
+              const auto* b = surface->getBlas();
+              if (b && b->dynamicBlas != nullptr && b->dynamicBlas->accelerationStructureReference == vk.accelerationStructureReference)
+                terrain_probe::route(currentFrame, surface->getId(), vk, "unchanged-dynamic", t == Tlas::Unordered, 0);
+            }
+          }
+        }
         // Touch only merged BLASes represented in the cached scene. Keeping
         // unused pool entries young forever also pins their old OMM resources.
         for (auto& bucket : m_cachedBuckets) {
@@ -1337,6 +1463,9 @@ namespace dxvk {
           (tlasInst.instanceCustomIndex & ~uint32_t(CUSTOM_INDEX_SURFACE_MASK)) |
           (surfaceOffset & uint32_t(CUSTOM_INDEX_SURFACE_MASK));
 
+        if (terrain_probe::active(currentFrame)) for (uint32_t i = 0; i < cached.surfaces.size(); ++i)
+          terrain_probe::route(currentFrame, cached.surfaces[i]->getId(), tlasInst, "restored-merged",
+            cached.isUnordered && RtxOptions::enableSeparateUnorderedApproximations(), i);
         if (cached.isUnordered && RtxOptions::enableSeparateUnorderedApproximations()) {
           m_mergedInstances[Tlas::Unordered].push_back(tlasInst);
         } else {
@@ -1540,6 +1669,8 @@ namespace dxvk {
       blasInstance.flags ^= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
     }
 
+    terrain_probe::route(m_device->getCurrentFrameId(), instance->getId(), blasInstance, "dynamic",
+      instance->usesUnorderedApproximations() && RtxOptions::enableSeparateUnorderedApproximations(), 0);
     if (instance->usesUnorderedApproximations() && RtxOptions::enableSeparateUnorderedApproximations()) {
       m_mergedInstances[Tlas::Unordered].push_back(blasInstance);
     } else {
@@ -1745,6 +1876,10 @@ namespace dxvk {
         (bucket->customIndexFlags & ~uint32_t(CUSTOM_INDEX_SURFACE_MASK)) |
         (bucket->reorderedSurfacesOffset & uint32_t(CUSTOM_INDEX_SURFACE_MASK));
       memcpy(static_cast<void*>(&instance.transform.matrix[0][0]), &identityTransform[0][0], sizeof(VkTransformMatrixKHR));
+      if (terrain_probe::active(currentFrame)) for (uint32_t i = 0; i < bucket->originalInstances.size(); ++i)
+        terrain_probe::route(currentFrame, bucket->originalInstances[i]->getId(), instance,
+          canSkipBuild ? "content-reused-merged" : "built-merged",
+          bucket->usesUnorderedApproximations && RtxOptions::enableSeparateUnorderedApproximations(), i);
 
       if (bucket->usesUnorderedApproximations && RtxOptions::enableSeparateUnorderedApproximations()) {
         m_mergedInstances[Tlas::Unordered].push_back(instance);

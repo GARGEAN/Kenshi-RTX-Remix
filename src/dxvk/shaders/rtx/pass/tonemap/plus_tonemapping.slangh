@@ -1,0 +1,34 @@
+#ifndef KENSHI_PLUS_TONEMAPPING_SLANGH
+#define KENSHI_PLUS_TONEMAPPING_SLANGH
+
+#include "rtx/pass/tonemap/plus_tonemapping.h"
+#include "rtx/pass/tonemap/plus/aces.slangh"
+#include "rtx/pass/tonemap/plus/agx.slangh"
+#include "rtx/pass/tonemap/plus/hable.slangh"
+#include "rtx/pass/tonemap/plus/lottes.slangh"
+#include "rtx/pass/tonemap/plus/psycho17.slangh"
+#include "rtx/pass/tonemap/plus/gt7.slangh"
+#include "rtx/pass/tonemap/plus/neutwo.slangh"
+
+float3 applyPlusToneMapping(float3 color, PlusToneMappingArgs args)
+{
+  const float4 p = args.params0;
+  const float4 q = args.params1;
+  const float4 r = args.params2;
+  switch (args.operatorId)
+  {
+    case 1: return acesHill(color, false);
+    case 2: return acesNarkowicz(color);
+    case 3: return hableFilmicToneMapping(color, p.x, p.y, p.z, p.w, q.x, q.y, q.z, q.w);
+    case 4: return agxMinimalToneMapping(color, p.x, uint(p.y));
+    case 5: return lottesToneMapping(color, p.x, p.y, p.z, p.w, q.x);
+    case 6: return renodx::tonemap::psycho::psychotm_test17(
+      color, 1.0f, p.x, p.y, p.z, p.w, q.x, q.y,
+      100.0f, q.z, 1.0f, 0, q.w, float3(0.18f), float3(0.18f), r.x, int(r.y), 1.0f);
+    case 7: return gt7ToneMapping(color);
+    case 8: return neutwo_PerChannel(color);
+    default: return saturate(color);
+  }
+}
+
+#endif

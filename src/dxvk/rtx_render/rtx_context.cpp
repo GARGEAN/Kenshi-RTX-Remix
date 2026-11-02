@@ -1,4 +1,6 @@
 #include "../../util/util_kenshi_telemetry.h"
+#include "../../util/util_kenshi_weather.h"
+#include "../../util/util_kenshi_exposure.h"
 /*
 * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
 *
@@ -33,6 +35,7 @@
 #include "rtx_shader_manager.h"
 #include "dxvk_adapter.h"
 #include "rtx_context.h"
+#include "rtx_plus_tonemap.h"
 #include "../../util/util_kenshi_fault.h"
 #include "../../util/util_kenshi_terrain_audit.h"
 #include "../../util/util_kenshi_material_probe.h"
@@ -100,8 +103,63 @@
 
 namespace dxvk {
 
-  // Owned by the context, allocated only while native highlights are submitted. These images never
-  // enter the scene/material/denoiser caches.
+  // V848: read Remix's auto-exposure back for the rain exposure-influence
+  // control. One 4-byte copy per frame into a host-visible buffer, read a frame
+  // or more later without a stall. Leaked on purpose: no static destructor may
+  // release device objects after the device is gone. Bound to the first device.
+  namespace {
+    struct KenshiExposureReadback {
+      DxvkDevice* device = nullptr;
+      Rc<DxvkBuffer> buffer;
+      uint32_t pendingFrame = ~0u;
+    };
+
+    void kenshiExposureReadback(Rc<DxvkContext> ctx, DxvkAutoExposure& autoExposure) {
+      static KenshiExposureReadback* s = new KenshiExposureReadback();
+      DxvkDevice* device = ctx->getDevice().ptr();
+      if (s->device != nullptr && s->device != device)
+        return;
+      if (!autoExposure.enabled()) {
+        kenshi_exposure::autoExposure.store(0.0f, std::memory_order_relaxed);
+        return;
+      }
+      const Rc<DxvkImage>& image = autoExposure.getExposureTexture().image;
+      if (image == nullptr)
+        return;
+      const uint32_t frame = device->getCurrentFrameId();
+      if (s->pendingFrame != ~0u) {
+        if (frame == s->pendingFrame || s->buffer->isInUse())
+          return;
+        s->pendingFrame = ~0u;
+        const float* value = static_cast<const float*>(s->buffer->mapPtr(0));
+        if (value != nullptr && std::isfinite(*value) && *value > 0.0f)
+          kenshi_exposure::autoExposure.store(*value, std::memory_order_relaxed);
+        return;
+      }
+      if (s->device == nullptr) {
+        DxvkBufferCreateInfo info;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+        info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        info.size = sizeof(float);
+        s->buffer = device->createBuffer(info,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+          DxvkMemoryStats::Category::RTXBuffer, "kenshi exposure readback");
+        s->device = device;
+      }
+      if (s->buffer == nullptr)
+        return;
+      const VkImageSubresourceLayers layer { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      ctx->copyImageToBuffer(s->buffer, 0, 1, 0, image, layer,
+        VkOffset3D { 0, 0, 0 }, VkExtent3D { 1, 1, 1 });
+      ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+      s->pendingFrame = frame;
+    }
+  }
+
+  // V792: owned by the context, allocated only while native highlights are
+  // submitted. These images never enter the scene/material/denoiser caches.
   struct KenshiSignOverlay {
     Resources::Resource color;
     Resources::Resource depth;
@@ -665,6 +723,7 @@ namespace dxvk {
     static RenderPassIntegrateIndirectRaytraceMode sPrevRenderPassIntegrateIndirectRaytraceMode = RenderPassIntegrateIndirectRaytraceMode::Count;
     static UpscalerType sPrevUpscalerType = UpscalerType::None;
     static uint32_t sPrevKenshiTerrainSecondaryShadingMode = UINT32_MAX;
+    static bool sPrevKenshiAmbientMapDrive = false;
 
     if (sPrevRenderPassGBufferRaytraceMode != RtxOptions::renderPassGBufferRaytraceMode() ||
         sPrevRenderPassIntegrateDirectRaytraceMode != RtxOptions::renderPassIntegrateDirectRaytraceMode() ||
@@ -687,6 +746,12 @@ namespace dxvk {
     // changes.
     if (sPrevKenshiTerrainSecondaryShadingMode != KenshiTerrainOptions::secondaryShadingMode()) {
       sPrevKenshiTerrainSecondaryShadingMode = KenshiTerrainOptions::secondaryShadingMode();
+      m_resetHistory = true;
+    }
+
+    const bool spatialBiome = KenshiOptions::kenshiAmbientMapDrive();
+    if (sPrevKenshiAmbientMapDrive != spatialBiome) {
+      sPrevKenshiAmbientMapDrive = spatialBiome;
       m_resetHistory = true;
     }
 
@@ -752,12 +817,52 @@ namespace dxvk {
   }
 
   // Hooked into D3D11 presentImage (same place HUD rendering is)
+  // DX11_V809: one telemetry report per session, once startup presets and support
+  // checks have settled: every setting saved in user.conf whose effective value is not
+  // the saved one (with the layer that wins), and every saved setting a config layer
+  // also sets. Startup code writing the user layer, or above it, used to revert saved
+  // choices silently; this makes any remaining case visible.
+  static void logSavedSettingsAudit() {
+    const RtxOptionLayer* userLayer = RtxOptionLayer::getUserLayer();
+    if (!userLayer)
+      return;
+    uint32_t saved = 0, overridden = 0, alsoInConfig = 0;
+    for (const auto& [hash, option] : RtxOptionImpl::getGlobalOptionMap()) {
+      const GenericValue* value = option->getGenericValue(userLayer);
+      if (!value)
+        continue;
+      ++saved;
+      const auto& layers = option->getLayerValueQueue();
+      const std::string savedText = option->genericValueToString(*value);
+      const std::string effectiveText = option->getResolvedValueAsString();
+      if (savedText != effectiveText && !layers.empty()) {
+        ++overridden;
+        Logger::warn(str::format("[settings-audit] ", option->getFullName(), " saved=", savedText,
+          " effective=", effectiveText, " from \"", layers.begin()->first.name, "\""));
+      }
+      for (const auto& [key, layered] : layers) {
+        // Config layers only: dxvk.conf, hardcoded exe config, rtx.conf, base-game mod.
+        if (key.priority < kRtxOptionLayerDxvkConfKey.priority || key.priority > kRtxOptionLayerBaseGameModKey.priority)
+          continue;
+        ++alsoInConfig;
+        Logger::info(str::format("[settings-audit] ", option->getFullName(), " also set in \"", key.name,
+          "\" = ", option->genericValueToString(layered.value), "; user.conf wins"));
+      }
+    }
+    Logger::info(str::format("[settings-audit] user.conf: ", saved, " saved settings, ", overridden,
+      " overridden after startup, ", alsoInConfig, " also set in a config layer"));
+  }
+
   void RtxContext::injectRTX(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targetImage) {
     if (!kenshi_telemetry::enabled()) {
       s_triggerDebugScreenshot = false;
       s_gbufferBurstFramesRemaining = 0;
       s_gpuPrintWindowFramesRemaining = 0;
     }
+    // DX11_V809: audit saved settings once, 120 injected frames in (telemetry only).
+    static uint32_t s_injectedFrames = 0;
+    if (s_injectedFrames < 120 && ++s_injectedFrames == 120 && kenshi_telemetry::enabled())
+      logSavedSettingsAudit();
     ScopedCpuProfileZone();
 #ifdef REMIX_DEVELOPMENT
     m_currentPassStage = RtxFramePassStage::FrameBegin;
@@ -1965,7 +2070,20 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
         wetnessRaw < 0.0f ? 0.0f : (wetnessRaw > 4.0f ? 4.0f : wetnessRaw);
       constants.kenshiWetness = std::min(kenshiWetness * wetnessStrength, 1.0f);
       constants.kenshiWaterHeight = kenshiWaterHeight;
-      // Characters' own gloss gain. Zero leaves roughness untouched.
+      // DX11_V829: terrain absorbance - see RaytraceArgs.
+      {
+        float absorbance[8] = {};
+        SceneManager::getKenshiTerrainAbsorbance(absorbance);
+        constants.kenshiTerrainAbsorbance0 = absorbance[0];
+        constants.kenshiTerrainAbsorbance1 = absorbance[1];
+        constants.kenshiTerrainAbsorbance2 = absorbance[2];
+        constants.kenshiTerrainAbsorbance3 = absorbance[3];
+        constants.kenshiTerrainAbsorbance4 = absorbance[4];
+        constants.kenshiTerrainAbsorbance5 = absorbance[5];
+        constants.kenshiTerrainAbsorbance6 = absorbance[6];
+        constants.kenshiTerrainAbsorbance7 = absorbance[7];
+      }
+      // DX11_V556: characters' own gloss gain. Zero leaves roughness untouched.
       constants.kenshiCharacterGloss = KenshiOptions::kenshiCharacterGloss();
 
       // Kenshi's biome dust. The strength folds in here, so zero costs the shader nothing (as with wetness).
@@ -2198,17 +2316,20 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     constants.skyBrightness = RtxOptions::skyBrightness();
     constants.skyProbeDecodeGamma = RtxOptions::skyProbeDecodeGamma();
     constants.skyProbeBlackPoint = RtxOptions::skyProbeBlackPoint();
-    constants.skyProbeLightBrightness = RtxOptions::skyProbeLightBrightness();
-    // Night floor for the sky's lighting contribution only.
-    constants.skyProbeLightFloor = std::max(KenshiOptions::skyLightFloor(), 0.0f);
-    // Per-region ambient tint from Kenshi's ambient map; the harvest writes it on the derived option layer
-    // every frame.
+    // V847: Kenshi's overcast scales the light the sky casts, not how it looks.
     {
-      const Vector3 ambientTint = KenshiOptions::kenshiAmbientTint();
-      constants.kenshiAmbientTintR = std::max(ambientTint.x, 0.0f);
-      constants.kenshiAmbientTintG = std::max(ambientTint.y, 0.0f);
-      constants.kenshiAmbientTintB = std::max(ambientTint.z, 0.0f);
+      const float overcast = std::min(std::max(
+        kenshi_weather::overcast.load(std::memory_order_relaxed), 0.0f), 1.0f);
+      const float overcastSky = 1.0f + overcast
+        * (std::max(KenshiOptions::kenshiOvercastSkyLight(), 0.0f) - 1.0f);
+      constants.skyProbeLightBrightness = RtxOptions::skyProbeLightBrightness() * overcastSky;
     }
+    // DX11_V482: night floor for the sky's LIGHTING contribution only.
+    constants.skyProbeLightFloor = std::max(KenshiOptions::skyLightFloor(), 0.0f);
+    constants.kenshiAmbientReserved0 = 0.0f;
+    constants.kenshiAmbientReserved1 = 0.0f;
+    constants.kenshiAmbientReserved2 = 0.0f;
+    getSceneManager().setKenshiBiomeMapArgs(constants);
 
     // DX11_V307_NO_DEGENERATE_SKY_PROBE: SkyboxRasterization makes every
     // g-buffer/indirect miss sample the SkyProbe cubemap by ray direction. That
@@ -2325,9 +2446,36 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     // so the rain-only calibration is deliberately applied here, live per frame.
     constants.kenshiRainEmissionScale = KenshiOptions::kenshiRainBrightness() * std::clamp(
       KenshiOptions::kenshiFogSunDir().y * 5.0f + 0.2f, 0.1f, 1.0f);
+    // V848: rain exposure influence. 1 keeps rain as HDR light under Remix's
+    // auto-exposure (the pre-V848 behaviour); 0 cancels the auto-exposure on rain,
+    // so its on-screen brightness stops following the scene. Blended in log space
+    // around the daytime reference, where every setting looks the same.
+    {
+      const float influence = std::clamp(KenshiOptions::kenshiRainExposureInfluence(), 0.0f, 1.0f);
+      const float exposure = kenshi_exposure::autoExposure.load(std::memory_order_relaxed);
+      if (influence < 1.0f && exposure > 0.0f) {
+        const float ratio = std::clamp(kenshi_exposure::kRainReferenceExposure / exposure,
+                                       1.0f / 1024.0f, 1024.0f);
+        constants.kenshiRainEmissionScale *= std::pow(ratio, 1.0f - influence);
+      }
+    }
 
-    // Publish each active interior mask shell as an oriented box. The world placement arrives already
-    // resolved (see below).
+    // DX11_V638_KENSHI_INTERIOR_CLIP. Rebuild the world placement of each active
+    // interior mask shell and publish it as an oriented box.
+    //
+    // Kenshi's mask vertex program is handed only a combined worldViewProjMatrix
+    // (basic.hlsl:33), so a shell's world transform has to be recovered as
+    // `WVP * inverse(VP)` from the camera the same frame was drawn with. Two
+    // things about that are not knowable by reasoning and are resolved by
+    // measurement instead: HLSL packs constant-buffer matrices column-major by
+    // default, so the 16 floats read out of the buffer may be the transpose of
+    // what is wanted (this file's skinning path carries an empirical transpose
+    // flag for exactly that reason), and Remix's own convention has to agree.
+    //
+    // Rather than guess, both candidates are built and the one whose box centre
+    // lands nearest the camera wins. A character is standing INSIDE a shell
+    // whenever it is drawn at all, so the true centre is metres away and the
+    // wrong candidate is not close - a wide test, not a coin flip.
     constants.kenshiInteriorClipCount = 0u;
     constants.kenshiInteriorClipDebugAll =
       (KenshiOptions::kenshiInteriorClip() && KenshiOptions::kenshiInteriorClipDebugAll()) ? 1u : 0u;
@@ -2679,8 +2827,14 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     //
     // Falling back here makes the opt-in mean what DX11_V244 intended: NRC is
     // reachable only when it is explicitly asked for, no matter which layer set it.
+    // DX11_V809: NRC saved in user.conf or chosen in the menu IS the explicit opt-in;
+    // forcing ReSTIR GI on the Quality layer reverted that choice on every launch.
+    // NRC arriving from any other layer (presets, rtx.conf) still needs the variable.
+    const RtxOptionLayer* userLayer = RtxOptionLayer::getUserLayer();
+    const GenericValue* savedMode = userLayer ? RtxOptions::integrateIndirectMode.getGenericValue(userLayer) : nullptr;
+    const bool userChoseNrc = savedMode && savedMode->i == static_cast<int>(IntegrateIndirectMode::NeuralRadianceCache);
     if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache
-     && env::getEnvVar("DXVK_REMIX_ENABLE_NRC") != "1") {
+     && !userChoseNrc && env::getEnvVar("DXVK_REMIX_ENABLE_NRC") != "1") {
       Logger::warn(
         "[RTX] Neural Radiance Cache was selected without the explicit opt-in and is unstable on the "
         "DX11 path (REMIX-4105: null-address GPU write and device loss on the first NRC frame). "
@@ -2989,6 +3143,9 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
       getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
       rtOutput, GlobalTime::get().deltaTimeMs(), performSRGBConversion);
 
+    // V848: Remix's auto-exposure, for the rain exposure-influence control.
+    kenshiExposureReadback(Rc<DxvkContext>{this}, autoExposure);
+
     // We don't reset history for tonemapper on m_resetHistory for easier comparison when toggling raytracing modes.
     // The tone curve shouldn't be too different between raytracing modes, 
     // but the reset of denoised buffers causes wide tone curve differences
@@ -3000,6 +3157,10 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
         getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
         autoExposure.getExposureTexture().view,
         rtOutput, GlobalTime::get().deltaTimeMs(), performSRGBConversion, autoExposure.enabled());
+    }
+    if (RtxOptions::tonemappingMode() == TonemappingMode::Plus) {
+      dispatchPlusToneMapping(this, rtOutput, autoExposure.getExposureTexture().view,
+                              performSRGBConversion, autoExposure.enabled());
     }
     DxvkLocalToneMapping& localTonemapper = m_common->metaLocalToneMapping();
     if (localTonemapper.isActive()) {

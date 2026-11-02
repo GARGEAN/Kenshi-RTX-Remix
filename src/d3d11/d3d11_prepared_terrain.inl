@@ -31,9 +31,46 @@ namespace prepared_terrain_detail {
     if (r.count++ == 0) { r.slot = slot; r.a = a; r.b = b; r.c = c; r.d = d; r.e = e; }
     return false;
   }
+  // V853: retain identities used by the key, not the entire bound context.
+  // Material keys have no IA dependencies. Values copied into keys (constants,
+  // viewport, etc.) need no owner; pointer identities do, to prevent address reuse.
+  struct Dependencies {
+    Com<D3D11VertexShader> vs;
+    Com<D3D11PixelShader> ps;
+    Com<D3D11InputLayout> layout;
+    Com<D3D11BlendState> blend;
+    Com<D3D11DepthStencilState> depth;
+    Com<D3D11RasterizerState> raster;
+    std::vector<Com<D3D11Buffer>> buffers;
+    std::vector<Com<D3D11ShaderResourceView>> views;
+    std::vector<Com<D3D11SamplerState>> samplers;
+    std::vector<Com<D3D11RenderTargetView, false>> targets;
+    Com<D3D11DepthStencilView, false> depthView;
+    void retain(const D3D11ContextState& s, bool geometry) {
+      vs = s.vs.shader; ps = s.ps.shader;
+      blend = s.om.cbState; depth = s.om.dsState;
+      const auto* shader = ps->GetCommonShader();
+      for (uint32_t i = 0; i < s.ps.shaderResources.views.size(); ++i)
+        if (shader->DeclaresTextureBinding(i) && s.ps.shaderResources.views[i].ptr())
+          views.emplace_back(s.ps.shaderResources.views[i].ptr());
+      for (uint32_t i = 0; i < s.ps.samplers.size(); ++i)
+        if (shader->GetReflection()->findBinding(DxbcResourceKind::Sampler, i) && s.ps.samplers[i])
+          samplers.emplace_back(s.ps.samplers[i]);
+      if (!geometry) return;
+      layout = s.ia.inputLayout; raster = s.rs.state;
+      const auto slots = terrain_dependencies::vertexSlots(s);
+      for (uint32_t i = 0; i < s.ia.vertexBuffers.size(); ++i)
+        if ((slots & (1u << i)) && s.ia.vertexBuffers[i].buffer.ptr())
+          buffers.emplace_back(s.ia.vertexBuffers[i].buffer.ptr());
+      if (s.ia.indexBuffer.buffer.ptr()) buffers.emplace_back(s.ia.indexBuffer.buffer.ptr());
+      for (const auto& target : s.om.renderTargetViews)
+        if (target.ptr()) targets.emplace_back(target.ptr());
+      depthView = s.om.depthStencilView;
+    }
+  };
   struct Entry {
     Key input;
-    D3D11ContextState retainedState;
+    Dependencies dependencies;
     DrawCallState draw;
     DrawParameters params {};
     uint64_t normalRevision = 0, uvRevision = 0;
@@ -50,12 +87,14 @@ namespace prepared_terrain_detail {
     uint64_t ownerResets = 0, epochResets = 0, frameResets = 0;
     uint64_t fullExpired = 0, materialExpired = 0, attributeExpired = 0;
     uint64_t lookupAbsent = 0, lookupInput = 0, lookupAge = 0, lookupOutput = 0;
+    uint64_t meshConsidered = 0, meshHits = 0, meshMisses = 0, meshSeeds = 0;
+    uint64_t meshVerified = 0, meshMismatch = 0, meshUnverified = 0;
     uint32_t cameraFrame = ~0u;
     Matrix4 lastView, lastProjection;
     bool haveCamera = false, moving = false;
     struct Material {
       Key input;
-      D3D11ContextState retainedState;
+      Dependencies dependencies;
       LegacyMaterialData base, terrain;
       uint32_t lastUsed = 0;
     };
@@ -63,10 +102,42 @@ namespace prepared_terrain_detail {
     std::unordered_map<uint64_t, Entry> entries;
   };
   static thread_local Cache cache;
+  // V857: mesh reuse has its own off-switch and verification budget, so a mesh mismatch leaves terrain reuse on.
+  static bool meshesValid = true;
+  static uint32_t meshVerifyRemaining = 256;
+  static bool claimMeshVerification() {
+    if (!kenshi_telemetry::enabled() || meshVerifyRemaining == 0)
+      return false;
+    --meshVerifyRemaining;
+    return true;
+  }
+  static void disableMeshes(const char* message) {
+    meshesValid = false;
+    meshVerifyRemaining = 0;
+    cache.entries.clear();
+    Logger::err(message);
+  }
+  // Frees room for a new entry: first everything unused for 120 frames (lookups refuse them anyway), then, if the
+  // cache is still full, an arbitrary entry.
+  static void makeRoom(Cache& c, uint32_t frame) {
+    constexpr size_t kCapacity = 4096u;
+    if (c.entries.size() < kCapacity)
+      return;
+    for (auto i = c.entries.begin(); i != c.entries.end();)
+      i = frame - i->second.lastUsed > 120u ? c.entries.erase(i) : std::next(i);
+    if (c.entries.size() >= kCapacity)
+      c.entries.erase(c.entries.begin());
+  }
   struct VerificationGuard {
     bool pending = false;
+    bool mesh = false;
     ~VerificationGuard() {
       if (!pending) return;
+      // A mesh hit verified on a draw that left the function early was simply prepared afresh.
+      if (mesh) {
+        ++cache.meshUnverified;
+        return;
+      }
       ++cache.mismatch;
       prepared_terrain::enabled.store(false, std::memory_order_relaxed);
       prepared_terrain::verifyRemaining.store(0, std::memory_order_relaxed);
@@ -108,13 +179,27 @@ namespace prepared_terrain_detail {
     return true;
   }
   static bool inputKey(Key& k, const D3D11ContextState& s, const DrawCallState& d,
-                       bool indexed, UINT count, UINT start, INT base) {
+                       bool indexed, UINT count, UINT start, INT base, bool mesh) {
     // Ground's two known VS families use b0 only. Keep the complete PS b0 bytes
     // and decline shaders with other CB bindings, instead of guessing dependencies.
     const auto* ps = s.ps.shader.ptr() ? s.ps.shader->GetCommonShader() : nullptr;
     if (!ps || !ps->GetReflection() || !ps->GetReflection()->isValid()) return reject(PsReflection);
+    // V859: Fast Cache Keys reads the first extra slot from the shader's cached key layout, checked like the key.
+    const bool fastKeys = terrain_dependencies::fastKeysActive();
+    const bool verifyKeys = fastKeys && terrain_dependencies::fastKeyVerifyRemaining && kenshi_telemetry::enabled();
+    uint32_t extraCb = UINT32_MAX;
+    if (!fastKeys || verifyKeys) {
     for (uint32_t slot = 1; slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; ++slot)
-      if (ps->GetReflection()->findBinding(DxbcResourceKind::CBuffer, slot)) return reject(ExtraPsCb, slot);
+        if (ps->GetReflection()->findBinding(DxbcResourceKind::CBuffer, slot)) { extraCb = slot; break; }
+    }
+    if (fastKeys) {
+      const uint32_t cached = terrain_dependencies::psKeyLayout(s).extraConstantBufferSlot;
+      if (verifyKeys && cached != extraCb)
+        terrain_dependencies::fastKeyMismatch("extra constant buffer slot");
+      else
+        extraCb = cached;
+    }
+    if (extraCb != UINT32_MAX) return reject(ExtraPsCb, extraCb);
     if (s.gs.shader.ptr()) return reject(GeometryShader);
     if (s.hs.shader.ptr()) return reject(HullShader);
     if (s.ds.shader.ptr()) return reject(DomainShader);
@@ -123,7 +208,14 @@ namespace prepared_terrain_detail {
       if (s.so.targets[i].buffer.ptr()) return reject(StreamOutput, i);
     for (uint32_t i = 0; i < s.ps.unorderedAccessViews.size(); ++i)
       if (s.ps.unorderedAccessViews[i].ptr()) return reject(PsUav, i);
-    // Known ground VS has no SRV inputs; stale bound views cannot affect its outputs.
+    // Known ground VS has no SRV inputs; stale bound views cannot affect its outputs. A mesh VS that declares a
+    // texture could read its geometry from one, so such meshes are not reused.
+    if (mesh) {
+      const auto* vs = s.vs.shader.ptr() ? s.vs.shader->GetCommonShader() : nullptr;
+      if (!vs) return reject(VsSrv);
+      for (uint32_t i = 0; i < s.vs.shaderResources.views.size(); ++i)
+        if (vs->DeclaresTextureBinding(i)) return reject(VsSrv, i);
+    }
     if (d.getSkinningState().numBones) return reject(Bones, UINT32_MAX, d.getSkinningState().numBones);
     if (d.getGeometryData().numBonesPerVertex) return reject(BonesPerVertex, UINT32_MAX, d.getGeometryData().numBonesPerVertex);
     if (d.getGeometryData().hasPostVsPositionHashSeed) return reject(PostVsHash);
@@ -160,7 +252,8 @@ namespace prepared_terrain_detail {
     k.add(s.ia.indexBuffer.offset); k.add(s.ia.indexBuffer.format);
     // Material dependencies prefix this key. Only morph and world3x3 additionally
     // affect captured ground attributes; current view/projection is patched on hits.
-    if (!terrain_dependencies::named(k, s, "morph", 1)) return reject(CbMissing, 0);
+    // Ground's morph is required; a mesh shader has none, and its absence is part of the key.
+    if (!terrain_dependencies::named(k, s, "morph", 1) && !mesh) return reject(CbMissing, 0);
     float world[16] {};
     if (!readNamedConstant(s.vs.constantBuffers[0], s.vs.shader->GetCommonShader(), "worldMatrix", world, 16))
       return reject(CbMissing, 0);

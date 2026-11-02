@@ -1062,6 +1062,42 @@ namespace dxvk {
   }
   // NV-DXVK end
 
+  // DX11_V808: see util_kenshi_diagnostic_output.h. Same files, order and line
+  // parser as RtxOptionLayer::initializeSystemLayers, but silent: this runs from
+  // the logger's constructor during DLL load. A base-game-mod rtx.conf is not
+  // read here; D3D11Rtx reports any disagreement once options are loaded.
+  bool kenshi_telemetry::readLaunchFileOutput() {
+    Config merged;
+    auto parse = [&merged](const std::string& path) {
+      std::ifstream stream(str::tows(path.c_str()).c_str());
+      if (!stream)
+        return;
+      Config config;
+      ConfigContext ctx;
+      ctx.active = true;
+      std::string line;
+      while (std::getline(stream, line))
+        parseUserConfigLine(config, ctx, line);
+      merged.merge(config);
+    };
+    auto parseLayer = [&parse](const char* envVar, const char* fileName) {
+      const std::string paths = env::getEnvVar(envVar);
+      if (paths.empty()) {
+        parse(fileName);
+        return;
+      }
+      std::stringstream list(paths);
+      std::string path;
+      while (std::getline(list, path, ','))
+        if (!path.empty())
+          parse(path);
+    };
+    parseLayer("DXVK_CONFIG_FILE", "dxvk.conf");
+    parseLayer("DXVK_RTX_CONFIG_FILE", "rtx.conf");
+    parse("user.conf");
+    return merged.getOption<bool>("rtx.dx11.kenshiTelemetry", false);
+  }
+
   Config::Config() { }
   Config::~Config() { }
 

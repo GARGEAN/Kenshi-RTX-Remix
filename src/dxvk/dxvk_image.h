@@ -356,6 +356,11 @@ namespace dxvk {
       return m_hash;
     }
 
+    // V852: the owning D3D11 resource is gone; memory still alive is held elsewhere.
+    void markOwnerReleased() {
+      m_tracker.markOwnerReleased();
+    }
+
     void setDescriptorHash(XXH64_hash_t hash) {
       m_descriptorHash = hash;
     }

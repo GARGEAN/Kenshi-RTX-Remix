@@ -20,6 +20,8 @@
 #include "rtx_light_manager.h"       // createExternallyTrackedLight / updateExternallyTrackedLight
 #include "rtx_lights.h"              // RtDistantLight, RtLight
 #include "rtx_options.h"
+#include "rtx_kenshi_options.h"
+#include "../../util/util_kenshi_weather.h"
 #include "rtx/pass/raytrace_args.h"
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/pass/atmosphere/atmosphere_args.h" // MAX_MOONS (showAtmosphereUI moon loop)
@@ -214,8 +216,19 @@ namespace fork_hooks {
         const float physicalHalfAngle = numosActive
           ? args.sunAngularRadius
           : (RtxOptions::sunSize() * (kFhPi / 180.0f) * 0.5f);
-        const float sunHalfAngle = (softnessDeg > 0.0f) ? (softnessDeg * (kFhPi / 180.0f))
+        float sunHalfAngle = (softnessDeg > 0.0f) ? (softnessDeg * (kFhPi / 180.0f))
                                                         : physicalHalfAngle;
+        // V847: under Kenshi's overcast the sun is seen through the cloud deck:
+        // widen it toward the overcast softness. Brightness-neutral like the
+        // control above, and never narrower than the normal sun.
+        if (!numosActive) {
+          const float overcast = std::min(std::max(
+            kenshi_weather::overcast.load(std::memory_order_relaxed), 0.0f), 1.0f);
+          const float overcastHalfAngle =
+            std::max(KenshiOptions::kenshiOvercastSunSoftness(), 0.0f) * (kFhPi / 180.0f);
+          if (overcast > 0.0f && overcastHalfAngle > sunHalfAngle)
+            sunHalfAngle += (overcastHalfAngle - sunHalfAngle) * overcast;
+        }
         const Vector3 toSun = toWorld(sunDirYUp);
         const Vector3 propDir = (sunDirYUp.y > 0.0f) ? Vector3(-toSun.x, -toSun.y, -toSun.z)
                                                      : Vector3(0.0f, -1.0f, 0.0f);

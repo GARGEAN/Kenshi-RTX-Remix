@@ -339,6 +339,21 @@ struct Surface
     set { data0b.z = newValue ? packedFlagSet(data0b.z, 1 << 5) : packedFlagUnset(data0b.z, 1 << 5); }
   }
 
+  // V829: the Kenshi wetness rule for this draw (KENSHI_WET_MODE_* in
+  // opaque_surface_material_interaction.slangh), flags0 bits 6..8.
+  property uint kenshiWetMode
+  {
+    get { return (uint(data0b.z) >> 6u) & 7u; }
+    set { data0b.z = uint16_t((uint(data0b.z) & ~(7u << 6u)) | ((newValue & 7u) << 6u)); }
+  }
+
+  // V830: the entity's own wetness for KENSHI_WET_MODE_ENTITY*, flags0 bits 9..15,
+  // already scaled by the Wetness gain on the CPU.
+  property float kenshiEntityWetness
+  {
+    get { return float((uint(data0b.z) >> 9u) & 0x7fu) * (1.0f / 127.0f); }
+  }
+
   property uint16_t hashPacked
   {
     get { return data0b.w; }

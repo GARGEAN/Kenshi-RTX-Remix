@@ -37,11 +37,26 @@
 #include "rtx_intersection_test.h"
 #include "dxvk_device.h"
 
+#include <algorithm>
+#include <unordered_set>
+
 
 namespace dxvk {
 
-  // Native ground vertices carry tile placement. Keep source-ownership discrimination, while letting a
-  // native origin reset preserve the owner.
+  namespace {
+    using RetentionClock = std::chrono::steady_clock;
+    struct RetentionState {
+      const DxvkDevice* device = nullptr;
+      kenshi_retention::Pressure pressure;
+      RetentionClock::time_point budgetCheck{}, logTime{};
+      uint64_t used = 0, budget = 0, rangeReleased = 0, pressureReleased = 0;
+      std::unordered_map<const ReplacementInstance*, kenshi_retention::Absence> absences;
+    };
+    thread_local RetentionState retention;
+  }
+
+  // Native ground vertices carry tile placement. Keep V737 source ownership
+  // discrimination, while V739 lets a native origin reset preserve that owner.
   static XXH64_hash_t groundTrackingBucket(XXH64_hash_t topology,
       XXH64_hash_t vertices, const Matrix4& transform, XXH64_hash_t shader,
       uint32_t bones) {
@@ -598,6 +613,7 @@ namespace dxvk {
   }
 
   void DrawCallTracker::destroyReplacementInstance(ReplacementInstance* replacementInstance) {
+    retention.absences.erase(replacementInstance);
     kenshi_origin::state.nativeTracking.erase(replacementInstance);
     terrain_profile::forgetOwner(replacementInstance);
     if (!replacementInstance) {
@@ -634,20 +650,15 @@ namespace dxvk {
     const bool objectAntiCullingEnabled = RtxOptions::AntiCulling::isObjectAntiCullingEnabled();
     const bool lightAntiCullingEnabled = RtxOptions::AntiCulling::isLightAntiCullingEnabled();
     const bool isCameraCut = camera.isCameraCut();
-    const bool forceGC = (m_replacementInstances.size() >=
-        RtxOptions::AntiCulling::Object::numObjectsToKeep());
+    // V840: over the instance limit, release the farthest undrawn owners through
+    // the pressure path below instead of dropping every retained object at once.
+    // The all-at-once fallback (forceGC) remains only without range data.
+    const size_t keepLimit = RtxOptions::AntiCulling::Object::numObjectsToKeep();
+    const bool overLimit = m_replacementInstances.size() >= keepLimit;
 
     // Native hooks submit nearby off-screen objects continuously. The Remix
-    // fallback must not retain missing objects outside those radii indefinitely.
+    // fallback expires missing owners sooner outside those radii, or under pressure.
     // Keep this state off the device/bridge layout and on the owning CS thread.
-    using RetentionClock = std::chrono::steady_clock;
-    struct RetentionState {
-      const DxvkDevice* device = nullptr;
-      kenshi_retention::Pressure pressure;
-      RetentionClock::time_point budgetCheck{}, logTime{};
-      uint64_t used = 0, budget = 0, rangeReleased = 0, pressureReleased = 0;
-    };
-    static thread_local RetentionState retention;
     if (retention.device != m_device) { retention = {}; retention.device = m_device; }
     const auto now = RetentionClock::now();
     const auto& origin = kenshi_origin::state;
@@ -655,7 +666,11 @@ namespace dxvk {
       && origin.owner == m_device && kenshi_origin::finite(origin.snapshot)
       && origin.snapshotFrame == currentFrame && origin.eventFrame != currentFrame
       && camera.getLastUpdateFrame() == currentFrame;
-    if (rangeReady && now - retention.budgetCheck >= std::chrono::seconds(1)) {
+    const bool forceGC = overLimit && !rangeReady;
+    // Recheck every pressure frame so releases do not follow a stale one-second
+    // reading. This queries the heap budget; it does not wait for GPU completion.
+    if (rangeReady && (retention.pressure.active
+        || now - retention.budgetCheck >= std::chrono::milliseconds(250))) {
       retention.budgetCheck = now;
       const auto props = m_device->adapter()->memoryProperties();
       const auto memory = m_device->adapter()->getMemoryHeapInfo();
@@ -672,9 +687,15 @@ namespace dxvk {
       KenshiTerrainOptions::antiCullingRadius(), true);
     // The tracker does not carry the native OGRE class (prop versus landscape
     // decoration). Use the larger enabled non-ground radius, never the smaller.
-    const float objectRadius = std::max(
+    // V840: with Universal Anti-Culling the native hooks own every class within its
+    // range, so Remix keeps undrawn objects only within the universal range (short
+    // gaps) instead of holding a second, longer-lived copy out to 10000.
+    const float objectRadius = KenshiOptions::kenshiUniversalAntiCulling()
+      ? kenshi_retention::radius(true, KenshiOptions::kenshiUniversalAntiCullingRadius(), false)
+      : std::max(
       kenshi_retention::radius(KenshiOptions::kenshiInstanceAntiCulling(), KenshiOptions::kenshiInstanceAntiCullingRadius(), false),
       kenshi_retention::radius(KenshiOptions::kenshiTerrainFeatureAntiCulling(), KenshiOptions::kenshiTerrainFeatureAntiCullingRadius(), false));
+    const bool releasePressure = retention.pressure.active || overLimit;
     const Vector3 cameraPosition = camera.getPosition(false);
     struct Candidate { ReplacementInstance* owner; uint32_t unseen; double distanceSqr; };
     std::vector<Candidate> candidates;
@@ -692,6 +713,14 @@ namespace dxvk {
         continue;
       }
       const bool hasMeshes = replacementInstance->geometryBoundingBox.isValid();
+
+      double absentSeconds = 0;
+      if (hasMeshes && !hasLights && origin.nativeTracking.count(replacementInstance)
+          && replacementInstance->frameLastSeen < currentFrame) {
+        absentSeconds = retention.absences[replacementInstance].observe(replacementInstance->frameLastSeen, now);
+      } else {
+        retention.absences.erase(replacementInstance);
+      }
 
       if (replacementInstance->frameLastSeen + numFramesToKeepObjects <= currentFrame) {
         bool keepAlive = false;
@@ -773,11 +802,10 @@ namespace dxvk {
               replacementInstance->geometryBoundingBox.minPos, replacementInstance->geometryBoundingBox.maxPos,
               replacementInstance->objectToWorld, cameraPosition);
             if (distanceSqr < 0) ++invalidBounds;
-            else if (distanceSqr <= double(radius) * radius) ++nearProtected;
             else if (kenshi_retention::eligible(distanceSqr, radius, currentFrame,
-                       replacementInstance->frameLastSeen, retention.pressure.active)) {
+                       replacementInstance->frameLastSeen, releasePressure, absentSeconds)) {
               candidates.push_back({replacementInstance, currentFrame - replacementInstance->frameLastSeen, distanceSqr});
-            }
+            } else if (distanceSqr <= double(radius) * radius) ++nearProtected;
           }
         }
 
@@ -791,14 +819,17 @@ namespace dxvk {
       ++i;
     }
 
-    const size_t releaseCount = std::min<size_t>(candidates.size(), retention.pressure.active
-      ? kenshi_retention::pressureReleaseLimit : kenshi_retention::normalReleaseLimit);
+    size_t releaseLimit = releasePressure
+      ? kenshi_retention::pressureReleaseLimit : kenshi_retention::normalReleaseLimit;
+    if (m_replacementInstances.size() >= keepLimit)
+      releaseLimit = std::max(releaseLimit, m_replacementInstances.size() - keepLimit + 1);
+    const size_t releaseCount = std::min<size_t>(candidates.size(), releaseLimit);
     if (releaseCount) {
       // Submission recency, not original admission age. All candidates are outside
       // the protected range; use distance to break equally old candidates' ties.
       std::partial_sort(candidates.begin(), candidates.begin() + releaseCount, candidates.end(),
         [](const Candidate& a, const Candidate& b) {
-          return a.unseen != b.unseen ? a.unseen > b.unseen : a.distanceSqr > b.distanceSqr;
+          return kenshi_retention::fartherFirst(a.distanceSqr, a.unseen, b.distanceSqr, b.unseen);
         });
       std::unordered_set<ReplacementInstance*> selected;
       for (size_t i = 0; i < releaseCount; ++i) selected.insert(candidates[i].owner);
@@ -819,17 +850,18 @@ namespace dxvk {
     }
     if (now - retention.logTime >= std::chrono::seconds(5)) {
       retention.logTime = now;
-      KENSHI_DIAGNOSTIC_INFO(str::format("[RetainedGeometry V778] frame=", currentFrame,
+      KENSHI_DIAGNOSTIC_INFO(str::format("[RetainedGeometry V812] frame=", currentFrame,
         " rangeReady=", rangeReady, " pressure=", retention.pressure.active,
         " groundRadius=", groundRadius, " objectRadius=", objectRadius,
         " rangeReleased=", retention.rangeReleased, " pressureReleased=", retention.pressureReleased,
-        " farPending=", candidates.size() - releaseCount, " nearProtected=", nearProtected,
+        " pending=", candidates.size() - releaseCount, " nearProtected=", nearProtected,
         " invalidBounds=", invalidBounds, " unknownGeometry=", unknownGeometry,
         " heapUsedMiB=", retention.used >> 20, " heapBudgetMiB=", retention.budget >> 20));
     }
   }
 
   void DrawCallTracker::clear() {
+    if (retention.device == m_device) retention = {};
     if (kenshi_origin::state.owner == m_device) {
       kenshi_origin::state.nativeTracking.clear();
       kenshi_origin::state.retainedMotion.clear();

@@ -51,6 +51,10 @@
 struct remixapi_LightInfoUSDEXT;
 
 namespace dxvk {
+  namespace kenshi_light_profiles {
+    struct Profile;
+  }
+
   struct LightData {
     static std::optional<LightData> tryCreate(const Dx11LightDesc& light);
     static std::optional<LightData> tryCreate(const pxr::UsdPrim& lightPrim, const pxr::GfMatrix4f* pLocalToRoot, const bool isOverrideLight, const bool absoluteTransform);
@@ -59,6 +63,11 @@ namespace dxvk {
     RtLight toRtLight() const;
 
     void merge(const Dx11LightDesc& light);
+
+    // DX11_V849_KENSHI_LIGHT_PROFILES. Per-type tuning of a light converted from a
+    // Kenshi light volume. Applied after createFromPointSpot, so the stable hash
+    // still comes from the game's own position and an edit updates lights in place.
+    void applyKenshiProfile(const Dx11LightDesc& light, const kenshi_light_profiles::Profile& profile);
 
     static bool isSupportedUsdLight(const pxr::UsdPrim& lightPrim);
 

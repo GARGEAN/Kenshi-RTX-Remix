@@ -39,7 +39,6 @@ namespace dxvk::prepared_terrain {
       && name != "rtx.dx11.kenshiSkyXScaleParams"
       && name != "rtx.dx11.kenshiSkyXGeometry"
       && name != "rtx.dx11.kenshiFogSunDir"
-      && name != "rtx.dx11.kenshiAmbientTint"
       && name != "rtx.dx11.kenshiFogColour"
       && name != "rtx.dx11.kenshiFogParams"
       && name != "rtx.dx11.kenshiFogAtmoEnd"

@@ -42,6 +42,7 @@
 #include "rtx_options.h"
 #include "rtx_kenshi_options.h"
 #include "rtx_kenshi_flicker_trace.h"
+#include "rtx_kenshi_light_profiles.h"
 #include <map>
 #include <iomanip>
 #include "rtx_terrain_baker.h"
@@ -49,6 +50,11 @@
 #include "rtx_texture_owner_census.h"
 #include "rtx_cache_maintenance.h"
 #include "../../util/util_kenshi_terrain_audit.h"
+#include "../../util/util_kenshi_terrain_probe.h"
+#include "../../util/sync/sync_signal.h"
+#include <filesystem>
+#include <fstream>
+#include <process.h>
 #include <chrono>
 #include "rtx_xess.h"
 
@@ -82,6 +88,7 @@ namespace dxvk {
 
   #include "rtx_opaque_preparation.inl"
   #include "rtx_terrain_origin_history.inl"
+  #include "rtx_kenshi_terrain_probe.inl"
 
   namespace KenshiFlickerTrace {
     // Multiplicities matter: two identical rows are two draws, not one.
@@ -202,6 +209,9 @@ namespace dxvk {
       std::array<LegacyMaterialData::KenshiTerrainBiomeSet,
                  LegacyMaterialData::kKenshiTerrainBiomeSetCount>;
     std::atomic<float> s_kenshiWaterParams[19] = {};
+    std::mutex s_kenshiBiomeMapMutex;
+    TextureRef s_kenshiBiomeMapTexture;
+    Vector4 s_kenshiBiomeMapTransform = {};
 
     // Mutex rather than atomics: this struct must be read as a consistent whole, unlike the water params
     // where each scalar stands alone.
@@ -221,8 +231,12 @@ namespace dxvk {
     std::mutex s_kenshiWaterZoneMutex;
     std::atomic<float> s_kenshiWetness { 0.0f };
     std::atomic<float> s_kenshiWaterHeight { 0.0f };
-    // Kenshi's dust is a biome property, published last-draw-wins like wetness: every shader carrying it
-    // reports the same value at the same instant.
+    // DX11_V829: terrain `absorbance[2]`, the same global transport. Static
+    // storage, so zero until a terrain draw publishes it.
+    std::atomic<float> s_kenshiTerrainAbsorbance[8];
+    // DX11_V557: Kenshi's dust is a BIOME property, published the same
+    // last-draw-wins way V541 proved correct for wetness - every shader
+    // carrying it reports the same value at the same instant.
     std::atomic<float> s_kenshiDustColourR { 0.0f };
     std::atomic<float> s_kenshiDustColourG { 0.0f };
     std::atomic<float> s_kenshiDustColourB { 0.0f };
@@ -527,10 +541,43 @@ namespace dxvk {
   }
 
   void SceneManager::onDestroy() {
+    terrain_probe_gpu::destroy(m_device);
     m_accelManager.onDestroy();
     if (m_opacityMicromapManager) {
       m_opacityMicromapManager->onDestroy();
     }
+  }
+
+  // V841: identity of what cacheVertexDataOnGPU writes besides positions and
+  // normals - the input streams it reads and the layout it produces.
+  static XXH64_hash_t vertexStaticKey(const RasterGeometry& input, size_t vertexStride,
+      uint32_t positionOffset, bool forceNormals, bool preserveLayout) {
+    struct Stream { const void* buffer; uint64_t offset; uint32_t stride, format; };
+    struct Key {
+      XXH64_hash_t position, texcoord, layout;
+      Stream streams[4];
+      uint64_t vertexCount, vertexStride;
+      uint32_t positionOffset, flags;
+    };
+    Key key;
+    std::memset(&key, 0, sizeof(key));
+    const RasterBuffer* sources[4] = {
+      &input.positionBuffer, &input.normalBuffer, &input.texcoordBuffer, &input.color0Buffer };
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!sources[i]->defined()) continue;
+      key.streams[i].buffer = sources[i]->buffer().ptr();
+      key.streams[i].offset = sources[i]->offset();
+      key.streams[i].stride = sources[i]->stride();
+      key.streams[i].format = uint32_t(sources[i]->vertexFormat());
+    }
+    key.position = input.hashes[HashComponents::VertexPosition];
+    key.texcoord = input.hashes[HashComponents::VertexTexcoord];
+    key.layout = input.hashes[HashComponents::VertexLayout];
+    key.vertexCount = input.vertexCount;
+    key.vertexStride = vertexStride;
+    key.positionOffset = positionOffset;
+    key.flags = (forceNormals ? 1u : 0u) | (preserveLayout ? 2u : 0u);
+    return XXH3_64bits(&key, sizeof(key)) | 1u;
   }
 
   template<bool isNew>
@@ -672,6 +719,21 @@ namespace dxvk {
     if (historyLayoutChanged && result == ObjectCacheState::kUpdateInstance)
       result = ObjectCacheState::kUpdateBVH;
 
+    // V841: pose-only skinned updates. dispatchSkinning (submitDrawState) rewrites
+    // every position and normal from the game's bind-pose buffers on each
+    // build/update; the rest of the history buffer (UVs, colours, weights,
+    // tangents) depends only on the static input. When the buffer already holds
+    // exactly this input's static data, only its views are set up.
+    const XXH64_hash_t staticKey = vertexStaticKey(input, vertexStride, positionOffset,
+      forceNormals, preserveVertexLayout);
+    const bool poseOnlyEligible = !isNew && result == ObjectCacheState::kUpdateBVH
+      && !geometryBufferAllocationOnly && !historyLayoutChanged
+      && drawCallState.getSkinningState().numBones > 0 && input.numBonesPerVertex > 0
+      && input.blendWeightBuffer.defined() && !needsSmoothNormals && !forceNormals
+      && !normalPresenceChanged && !texcoordPresenceChanged && !colorPresenceChanged
+      && input.hashes[HashComponents::VertexPosition] == inOutGeometry.hashes[HashComponents::VertexPosition]
+      && input.hashes[HashComponents::VertexShader] == inOutGeometry.hashes[HashComponents::VertexShader];
+
     switch (result) {
       case ObjectCacheState::KBuildBVH: {
         // Set up the ideal vertex params, if input vertices are interleaved, it's safe to assume the positionBuffer stride is the vertex stride
@@ -734,6 +796,8 @@ namespace dxvk {
         }
 
         RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals);
+        output.historyStaticKey[0] = staticKey;
+        output.historyStaticKey[1] = 0;
 
         if (geometryBufferAllocationOnly) {
           ONCE(KENSHI_DIAGNOSTIC_INFO("[D3D11SceneManager] Vertex-cache upload active; later RT work suppressed."));
@@ -760,6 +824,7 @@ namespace dxvk {
 
           // Invalidate the current buffer
           output.historyBuffer[1] = nullptr;
+          output.historyStaticKey[0] = output.historyStaticKey[1] = 0;
 
           // Mark this object for realignment
           invalidateHistory = true;
@@ -772,8 +837,10 @@ namespace dxvk {
         if (kUseHistoryPingPong) {
           // Use the previous updates vertex data for previous position lookup
           std::swap(output.historyBuffer[0], output.historyBuffer[1]);
+          std::swap(output.historyStaticKey[0], output.historyStaticKey[1]);
 
           if (output.historyBuffer[0].ptr() == nullptr) {
+            output.historyStaticKey[0] = 0;
             // First frame this object has been dynamic need to allocate a 2nd frame of data to preserve history.
             output.historyBuffer[0] = m_device->createBuffer(output.historyBuffer[1]->info(), memoryProperty, DxvkMemoryStats::Category::RTXAccelerationStructure, "Geometry Buffer");
 
@@ -784,13 +851,30 @@ namespace dxvk {
           }
         }
 
+        const bool poseOnly = poseOnlyEligible && output.historyStaticKey[0] == staticKey;
+        if (poseOnly) {
+          // Views only: no copy, no interleave dispatch. Skinning fills positions
+          // and normals before any BLAS build or ray reads this buffer.
+          RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals, true, false, false);
+        } else {
         RtxGeometryUtils::cacheVertexDataOnGPU(ctx, input, output, forceNormals, geometryBufferAllocationOnly, geometryBufferAllocationOnly, geometryBufferAllocationOnly);
+          if (!geometryBufferAllocationOnly)
+            output.historyStaticKey[0] = staticKey;
+        }
+        if (kenshi_telemetry::enabled() && drawCallState.getSkinningState().numBones > 0) {
+          static uint64_t s_poseOnly = 0, s_poseFull = 0;
+          ++(poseOnly ? s_poseOnly : s_poseFull);
+          if (((s_poseOnly + s_poseFull) & 0x3fffu) == 0)
+            Logger::info(str::format("[SkinnedPose V841] skinned updates: poseOnlyReuse=", s_poseOnly,
+              " fullCopy=", s_poseFull));
+        }
 
         // The dynamic diagnostic performs the complete GPU interleave while frontend state restoration protects the native draw.
 
-        // The interleaver has written bind-pose vertices here and skinning runs later, so copying this buffer
-        // to history would record the bind pose as the previous world position. A changed layout has no
-        // compatible history; leave the previous-position binding absent for this update instead.
+        // V734: the interleaver has written bind-pose vertices here; skinning
+        // runs later. Copying this buffer to history records bind pose as the
+        // previous world position. A changed layout has no compatible history.
+        // Leave the previous-position binding absent for this update instead.
 
         // Assign the previous buffer using the last slice (copy most params from the position, just change buffer).
         // Without the ping-pong there is only one buffer, so previous == current
@@ -1479,6 +1563,7 @@ namespace dxvk {
       const uint64_t flickerPreviousId = existingInstance ? existingInstance->getId() : 0ull;
       RtInstance* instance = processDrawCallState(ctx, input, renderMaterialData,
           existingInstance, nullptr, geometryCacheOnly);
+      terrain_probe_gpu::capture(ctx, input, instance, replacementInstance->id);
       terrain_origin::observe(this, m_device->getCurrentFrameId(), input, instance);
       terrain_audit::draw(m_device->getCurrentFrameId(), 2, input,
         replacementInstance->id, instance ? instance->getId() : 0, input.getTransformData().objectToWorld);
@@ -2340,6 +2425,53 @@ namespace dxvk {
     return s_kenshiInteriorVolumes;
   }
 
+  void SceneManager::registerKenshiBiomeMap(const TextureRef& texture, const Vector4& transform) {
+    std::lock_guard<std::mutex> lock(s_kenshiBiomeMapMutex);
+    s_kenshiBiomeMapTexture = texture;
+    s_kenshiBiomeMapTransform = transform;
+  }
+
+  void SceneManager::prepareKenshiBiomeMap() {
+    m_kenshiBiomeMapTextureIndex = kSurfaceMaterialInvalidTextureIndex;
+    m_kenshiBiomeMapSamplerIndex = kSurfaceMaterialInvalidTextureIndex;
+    if (!KenshiOptions::kenshiAmbientMapDrive())
+      return;
+
+    TextureRef texture;
+    {
+      std::lock_guard<std::mutex> lock(s_kenshiBiomeMapMutex);
+      texture = s_kenshiBiomeMapTexture;
+      m_kenshiBiomeMapTransform = s_kenshiBiomeMapTransform;
+    }
+    if (texture.isImageEmpty())
+      return;
+
+    // Match the legacy lookup's ~256x256 mip and bilinear clamp filtering.
+    const auto& info = texture.getImageView()->image()->info();
+    uint32_t mip = 0u, width = info.extent.width, height = info.extent.height;
+    while (mip + 1u < info.mipLevels && width > 256u && height > 256u) {
+      ++mip; width = std::max(1u, width >> 1); height = std::max(1u, height >> 1);
+    }
+    m_kenshiBiomeMapMip = float(mip);
+    trackTexture(texture, m_kenshiBiomeMapTextureIndex, true);
+    m_kenshiBiomeMapSamplerIndex = trackSampler(m_device->getCommon()->getResources().getSampler(
+      VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VkClearColorValue {}, 0.0f, false));
+  }
+
+  void SceneManager::setKenshiBiomeMapArgs(RaytraceArgs& args) const {
+    args.kenshiBiomeMapTextureIndex = m_kenshiBiomeMapTextureIndex;
+    args.kenshiBiomeMapSamplerIndex = m_kenshiBiomeMapSamplerIndex;
+    args.kenshiBiomeMapScaleX = m_kenshiBiomeMapTransform.x;
+    args.kenshiBiomeMapScaleZ = m_kenshiBiomeMapTransform.y;
+    args.kenshiBiomeMapCameraU = m_kenshiBiomeMapTransform.z;
+    args.kenshiBiomeMapCameraV = m_kenshiBiomeMapTransform.w;
+    args.kenshiBiomeMapMip = m_kenshiBiomeMapMip;
+    args.kenshiBiomeSunEnabled = RtxOptions::kenshiSunDrive()
+      && RtxOptions::skyMode() == SkyMode::SkyboxRasterization;
+  }
+
   void SceneManager::registerKenshiWater(const KenshiWaterParams& params) {
     // The first 13 only: rain (13) and the scum trio (14-16) come from the near-water shaders alone, and
     // the distant one reports zero for all of them.
@@ -2680,6 +2812,16 @@ namespace dxvk {
   void SceneManager::getKenshiWetness(float& wetness, float& waterHeight) {
     wetness = s_kenshiWetness.load(std::memory_order_relaxed);
     waterHeight = s_kenshiWaterHeight.load(std::memory_order_relaxed);
+  }
+
+  void SceneManager::registerKenshiTerrainAbsorbance(const float absorbance[8]) {
+    for (uint32_t i = 0; i < 8u; ++i)
+      s_kenshiTerrainAbsorbance[i].store(absorbance[i], std::memory_order_relaxed);
+  }
+
+  void SceneManager::getKenshiTerrainAbsorbance(float absorbance[8]) {
+    for (uint32_t i = 0; i < 8u; ++i)
+      absorbance[i] = s_kenshiTerrainAbsorbance[i].load(std::memory_order_relaxed);
   }
 
   void SceneManager::registerKenshiTerrainBiomeSets(
@@ -3526,7 +3668,13 @@ namespace dxvk {
           " albedoKey=", material.getColorTexture().getUniqueKey(),
           " materialHash=", material.getHash(), " textured=", material.usesTexture(),
           " texgen=", uint32_t(drawCallState.getTransformData().texgenMode),
-          " uvBuffer=", drawCallState.getGeometryData().texcoordBuffer.defined()));
+          " uvBuffer=", drawCallState.getGeometryData().texcoordBuffer.defined(),
+          " construction=", material.kenshiConstruction,
+          " constructionParams=[", material.kenshiConstructionParams.x, ",", material.kenshiConstructionParams.y,
+          ",", material.kenshiConstructionParams.z, "] constructionGrid=", material.kenshiConstructionGridTexture.getUniqueKey(),
+          " surfaceConstruction=", instance->surface.kenshiConstruction,
+          " fullyOpaque=", instance->surface.alphaState.isFullyOpaque,
+          " surfaceMaterialIndex=", instance->surface.surfaceMaterialIndex));
       } else ++kenshi_material_probe::sceneSuppressed;
     }
 
@@ -3712,6 +3860,33 @@ namespace dxvk {
       }
       ++textureSlot;
     });
+
+    // DX11_V832_KENSHI_TEXTURE_OBJECT_KEY: key on the texture OBJECTS too.
+    // Image hashes cover only the first 32-64 KB of the first upload, and 100
+    // of Kenshi's 1907 textures share one with a different texture (face
+    // diffuses, head normals, body masks, undershirt normals). On a hit this
+    // cache returned the first draw's texture indices for a different texture.
+    // The head normal, muscle, dual and dust maps were not in the key at all.
+    const auto hashTextureObject = [&](const TextureRef& texture) {
+      const uint64_t runtimeTextureKey =
+        texture.isValid() ? static_cast<uint64_t>(texture.getUniqueKey()) : 0ull;
+      preCreationHash = XXH64(&runtimeTextureKey, sizeof(runtimeTextureKey), preCreationHash);
+    };
+    renderMaterialData.forEachTexture(hashTextureObject);
+    hashTextureObject(renderMaterialData.getKenshiCharacterBodyMaskTexture());
+    hashTextureObject(renderMaterialData.getKenshiCharacterHeadMaskTexture());
+    hashTextureObject(renderMaterialData.getKenshiCharacterHairTexture());
+    hashTextureObject(renderMaterialData.getKenshiCharacterBeardTexture());
+    hashTextureObject(renderMaterialData.getKenshiCharacterHeadNormalTexture());
+    hashTextureObject(renderMaterialData.getKenshiMuscleBlendTexture());
+    hashTextureObject(renderMaterialData.getKenshiDualNormalTexture());
+    hashTextureObject(renderMaterialData.getKenshiDualMetalTexture());
+    hashTextureObject(renderMaterialData.getKenshiColorMaskTexture());
+    hashTextureObject(renderMaterialData.getKenshiVestDiffuseTexture());
+    hashTextureObject(renderMaterialData.getKenshiVestNormalTexture());
+    hashTextureObject(renderMaterialData.getKenshiVestMaskTexture());
+    hashTextureObject(renderMaterialData.getKenshiConstructionGridTexture());
+    hashTextureObject(renderMaterialData.getKenshiDustNoiseTexture());
 
     auto iter = m_preCreationSurfaceMaterialMap.find(preCreationHash);
     if (iter != m_preCreationSurfaceMaterialMap.end()) {
@@ -4321,6 +4496,17 @@ namespace dxvk {
       return;
     }
 
+    // DX11_V849_KENSHI_LIGHT_PROFILES. Only Kenshi's light-volume harvest carries a
+    // cull radius. Its type's profile is applied here, after the stable hash has
+    // been taken from the game's own position; Solo leaves other types out.
+    if (light.KenshiCullRadius > 0.0f) {
+      kenshi_light_profiles::Profile profile;
+      if (!kenshi_light_profiles::resolve(light, m_device->getCurrentFrameId(), profile)) {
+        return;
+      }
+      lightData->applyKenshiProfile(light, profile);
+    }
+
     const RtLight rtLight = lightData->toRtLight();
     const std::vector<AssetReplacement>* pReplacements = m_pReplacer->getReplacementsForLight(rtLight.getInitialHash());
 
@@ -4426,7 +4612,9 @@ namespace dxvk {
       }
 
       // This is a light coming from the game directly, so use the appropriate API for filter rules
-      m_lightManager.addGameLight(light.Type, rtLight, light.KenshiCullRadius);
+      // V849: lifetime and culling keep the game's own position, not a profile's offset.
+      m_lightManager.addGameLight(light.Type, rtLight, light.KenshiCullRadius,
+        Vector3(light.Position.x, light.Position.y, light.Position.z));
     }
   }
 
@@ -4518,6 +4706,7 @@ namespace dxvk {
   }
 
   void SceneManager::prepareSceneData(Rc<RtxContext> ctx, DxvkBarrierSet& execBarriers) {
+    terrain_probe_gpu::poll(m_device);
     terrain_profile::Scope terrainCpuScene(terrain_profile::Stage::Scene, 2);
     ScopedGpuProfileZone(ctx, "Build Scene");
 
@@ -4547,6 +4736,7 @@ namespace dxvk {
     buildKenshiTerrainBloodBuffer(ctx);
     buildKenshiWaterZoneBuffer(ctx);
     buildKenshiInteriorBuffer(ctx);
+    prepareKenshiBiomeMap(); // Reserve before publishing the bindless table.
 
     auto& textureManager = m_device->getCommon()->getTextureManager();
     // Must run before the publish below: the repair reserves new bindless indices, and an index reserved
@@ -4629,6 +4819,7 @@ namespace dxvk {
 
     // Call on the other managers to prepare their GPU data for the current scene
     m_accelManager.prepareSceneData(ctx, execBarriers, m_instanceManager);
+    terrain_probe_gpu::ordered(m_device, m_accelManager.getOrderedInstances());
     if (terrain_audit::active(m_device->getCurrentFrameId())) {
       const auto& textures = textureManager.getTextureTable();
       for (const auto* instance : m_accelManager.getOrderedInstances()) {

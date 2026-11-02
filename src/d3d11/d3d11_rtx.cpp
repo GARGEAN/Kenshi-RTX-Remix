@@ -1,4 +1,5 @@
 #include "../util/util_kenshi_telemetry.h"
+#include "../util/util_kenshi_weather.h"
 #include "d3d11_rtx.h"
 #include "../util/util_kenshi_terrain_profile.h"
 #include "../util/util_kenshi_city_cpu.h"
@@ -6,6 +7,7 @@
 #include "../util/util_kenshi_worker_cpu.h"
 #include "../util/util_kenshi_fault.h"
 #include "../util/util_kenshi_prepared_terrain.h"
+#include "../util/util_kenshi_vram_census.h"
 #include "d3d11_texture_resource_profile.h"
 #include "d3d11_named_constant_profile.h"
 #include "d3d11_instance_batch.h"
@@ -14,6 +16,7 @@
 #include "../util/util_kenshi_camera_audit.h"
 #include <intrin.h>
 #include "../util/util_kenshi_material_probe.h"
+#include "../util/util_kenshi_terrain_probe.h"
 #include <functional>
 #include <list>
 #include <unordered_set>
@@ -119,6 +122,20 @@ namespace dxvk {
         " radius=", radius, " terrainFeatures=", featureRadius > 0.0f, " featureRadius=", featureRadius,
         " (rigid instance lifetime remains native-controlled)"));
     }
+    if (s_kenshiBoundedInstanceCulling && kenshi_culling::setExtendedSettings(
+        KenshiOptions::kenshiUniversalAntiCulling(), KenshiOptions::kenshiUniversalAntiCullingRadius(),
+        KenshiOptions::kenshiCharacterAntiCullingRadius(), KenshiOptions::kenshiGrassAntiCullingRadius(),
+        KenshiOptions::kenshiShadowAntiCulling(), KenshiOptions::kenshiShadowAntiCullingDistance(),
+        KenshiOptions::kenshiVegetationAntiCullingRadius(), KenshiOptions::kenshiShadowHeightFactor())) {
+      KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiCulling V840] live settings: universalRadius=",
+        kenshi_culling::runtimeUniversalRadius.load(std::memory_order_relaxed),
+        " characterRadius=", kenshi_culling::runtimeCharacterRadius.load(std::memory_order_relaxed),
+        " grassRadius=", kenshi_culling::runtimeGrassRadius.load(std::memory_order_relaxed),
+        " shadowDistance=", kenshi_culling::runtimeShadowDistance.load(std::memory_order_relaxed),
+        " vegetationRadius=", kenshi_culling::runtimeVegetationRadius.load(std::memory_order_relaxed),
+        " shadowHeightFactor=", kenshi_culling::runtimeShadowHeightFactor.load(std::memory_order_relaxed),
+        " (0 = native culling)"));
+    }
   }
 
   // Per-frame capture attempt/failure counters. TU statics, not D3D11Rtx members: changing that
@@ -138,17 +155,6 @@ namespace dxvk {
 
   // Kenshi local lights (TU statics, see above). Reset next to m_submitRejectStats.
   static uint32_t s_kenshiLightsThisFrame = 0;
-
-  // Kenshi's per-region lighting map, read back from the texture the game binds at PS s3 on the sun
-  // composite. Filled once per image identity on the CS thread and sampled per frame on the app
-  // thread; s_kenshiAmbientMapValid is the release/acquire handshake between them.
-  static std::atomic<bool> s_kenshiAmbientMapValid { false };
-  static const void*       s_kenshiAmbientMapRequested = nullptr;
-  static uint32_t          s_kenshiAmbientMapW = 0;
-  static uint32_t          s_kenshiAmbientMapH = 0;
-  static std::vector<uint8_t> s_kenshiAmbientMapTexels;  // RGBA8, row-packed
-  static float             s_kenshiAmbientTint[3] = { 1.0f, 1.0f, 1.0f };
-  static float             s_kenshiAmbientSunScale = 1.0f;
 
   // Why a position capture declined. Several declines are deliberate (a draw whose instance state was
   // applied on the CPU must not be replayed; an indexed strip cannot be flattened without losing
@@ -996,7 +1002,7 @@ namespace dxvk {
     Object = 2u,           // interiorMask
   };
 
-  static KenshiInteriorFamily kenshiFindInteriorClipSlot(
+  static KenshiInteriorFamily kenshiSearchInteriorClipSlot(
       const D3D11CommonShader* commonPs, uint32_t& slotOut) {
     slotOut = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
     if (commonPs == nullptr)
@@ -1014,6 +1020,63 @@ namespace dxvk {
       }
     }
     return KenshiInteriorFamily::None;
+  }
+
+  // V860: the search's result depends only on the shader's reflected texture names, so with Interior Slot Cache it
+  // is derived once per shader on each draw thread. The entry retains the reflection, so its address cannot be
+  // reused. The flags record that the telemetry probe's log-once insert has run for the shader on this thread.
+  struct KenshiInteriorClipEntry {
+    Rc<DxbcRdef> reflection;
+    KenshiInteriorFamily family = KenshiInteriorFamily::None;
+    uint32_t slot = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    bool clipLogged = false;
+    bool missLogged = false;
+  };
+  static bool s_interiorSlotCacheValid = true;
+  static uint32_t s_interiorSlotVerifyRemaining = 256u, s_interiorSlotVerified = 0u;
+
+  // Returns the shader's cached entry.
+  // Returns null when the cache is off or invalidated, or the shader has no valid reflection.
+  static KenshiInteriorClipEntry* kenshiInteriorClipEntry(const D3D11CommonShader* commonPs) {
+    if (!KenshiOptions::kenshiCpuInteriorSlotCache() || !s_interiorSlotCacheValid || commonPs == nullptr)
+      return nullptr;
+    const DxbcRdef* reflection = commonPs->GetReflection();
+    if (reflection == nullptr || !reflection->isValid())
+      return nullptr;
+    static thread_local std::unordered_map<const DxbcRdef*, KenshiInteriorClipEntry> cache;
+    auto found = cache.find(reflection);
+    if (found == cache.end()) {
+      KenshiInteriorClipEntry entry;
+      // The underlying object is mutable; cast only to retain its reference count.
+      entry.reflection = const_cast<DxbcRdef*>(reflection);
+      entry.family = kenshiSearchInteriorClipSlot(commonPs, entry.slot);
+      found = cache.emplace(reflection, std::move(entry)).first;
+    }
+    return &found->second;
+  }
+
+  // With telemetry, the first 256 cached answers are also searched afresh, and a difference restores the search.
+  static KenshiInteriorFamily kenshiFindInteriorClipSlot(
+      const D3D11CommonShader* commonPs, uint32_t& slotOut) {
+    const KenshiInteriorClipEntry* entry = kenshiInteriorClipEntry(commonPs);
+    if (entry == nullptr)
+      return kenshiSearchInteriorClipSlot(commonPs, slotOut);
+    if (s_interiorSlotVerifyRemaining && kenshi_telemetry::enabled()) {
+      --s_interiorSlotVerifyRemaining; ++s_interiorSlotVerified;
+      uint32_t searchedSlot = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+      const KenshiInteriorFamily searched = kenshiSearchInteriorClipSlot(commonPs, searchedSlot);
+      if (searched != entry->family || searchedSlot != entry->slot) {
+        s_interiorSlotCacheValid = false; s_interiorSlotVerifyRemaining = 0u;
+        Logger::err("[InteriorSlots V860] cached interior clip slot mismatch; per-draw search restored");
+        slotOut = searchedSlot;
+        return searched;
+      }
+      if (!s_interiorSlotVerifyRemaining)
+        KENSHI_DIAGNOSTIC_INFO(str::format("[InteriorSlots V860] verification complete checks=",
+          s_interiorSlotVerified, " mismatches=0"));
+    }
+    slotOut = entry->slot;
+    return entry->family;
   }
 
   // Is this shader's geometry allowed to be culled by the interior volume?
@@ -1050,6 +1113,26 @@ namespace dxvk {
     ONCE(KENSHI_DIAGNOSTIC_INFO("[MaterialMetadata V699] constantLocations=1 terrainSlots=1 liveValues=1 verification=0"));
     return cache.emplace(reflection, std::move(entry)).first->second.profile;
   }
+
+  // V857: the game-state detector names a shader's cbuffer 0 declares (D3D11NamedConstantProfile::DetectorName).
+  static uint32_t kenshiDetectorNames(const D3D11CommonShader* shader) {
+    if (shader == nullptr)
+      return 0u;
+    const DxbcRdef* reflection = shader->GetReflection();
+    if (reflection == nullptr || !reflection->isValid())
+      return 0u;
+    return getNamedConstantProfile(reflection).detectorMask();
+  }
+
+  // Calls fn on scope exit. It holds the callable by reference, so no std::function is built per draw.
+  template<typename Fn>
+  struct KenshiScopeExit {
+    explicit KenshiScopeExit(const Fn& fn) : m_fn(fn) { }
+    ~KenshiScopeExit() { m_fn(); }
+    KenshiScopeExit(const KenshiScopeExit&) = delete;
+    KenshiScopeExit& operator=(const KenshiScopeExit&) = delete;
+    const Fn& m_fn;
+  };
 
   static bool readNamedConstant(
       const D3D11ConstantBufferBinding& cb,
@@ -1092,6 +1175,63 @@ namespace dxvk {
       if (!std::isfinite(out[i])) return false;
     }
     return true;
+  }
+
+  // DX11_V829_KENSHI_WETNESS_FAMILIES: which wetness rule the game's own pixel
+  // shader applies. Read off its reflection, so one rule covers every
+  // permutation; checked against all 190 cached pixel shaders (2026-10-11):
+  //   `wetness` used                                -> Global  (80: objects, terrain)
+  //   ... and no glossMult/absorbance, `threshold`  -> Grass   (1: grass_fs)
+  //   `wetness` declared unused, waterHeightRel used -> Dry    (11: INTERIOR)
+  //   no `wetness`, waterHeightRel used              -> Entity (6: character,
+  //                                                     skin, creature - wet.x)
+  //   otherwise                                      -> None   (triplanar, water,
+  //                                                     sky, distant town, post)
+  // A shader without reflection keeps the pre-V829 behaviour (Global).
+  static KenshiWetMode kenshiClassifyWetMode(const D3D11CommonShader* ps) {
+    if (ps == nullptr)
+      return KenshiWetMode::Global;
+    const DxbcRdef* reflection = ps->GetReflection();
+    if (reflection == nullptr || !reflection->isValid())
+      return KenshiWetMode::Global;
+    const auto& profile = getNamedConstantProfile(reflection);
+    const auto* wetness = profile.find("wetness");
+    const auto* water = profile.find("waterHeightRel");
+    const bool waterUsed = water != nullptr && water->used;
+    if (wetness != nullptr && wetness->used) {
+      if (profile.find("glossMult") == nullptr && profile.find("absorbance") == nullptr
+       && profile.find("threshold") != nullptr)
+        return KenshiWetMode::Grass;
+      return KenshiWetMode::Global;
+    }
+    if (wetness != nullptr)
+      return waterUsed ? KenshiWetMode::Dry : KenshiWetMode::None;
+    if (!waterUsed)
+      return KenshiWetMode::None;
+    // DX11_V830: character.hlsl is the one Entity family without glossMult
+    // (2 of the 6 cached Entity shaders); skin.hlsl and creature.hlsl declare it.
+    return profile.find("glossMult") != nullptr
+      ? KenshiWetMode::Entity : KenshiWetMode::EntityCharacter;
+  }
+
+  // DX11_V830_KENSHI_ENTITY_WETNESS: the entity's own wetness, `waterLine.z`
+  // off the vertex shader's b0 (see the note in
+  // opaque_surface_material_interaction.slangh), times the Wetness gain and
+  // quantised to the surface's 7 bits. A draw whose VS does not expose it falls
+  // back to the weather scalar, the V829 behaviour.
+  static uint8_t kenshiReadEntityWetness(const D3D11CommonShader* vs,
+                                     const D3D11ConstantBufferBinding& vsCb) {
+    float amount = 0.0f;
+    float waterLine[3] = {};
+    if (vs != nullptr && readNamedConstant(vsCb, vs, "waterLine", waterLine, 3u)) {
+      amount = waterLine[2];
+    } else {
+      float waterHeight = 0.0f;
+      SceneManager::getKenshiWetness(amount, waterHeight);
+    }
+    const float gain = std::clamp(KenshiOptions::kenshiWetness(), 0.0f, 4.0f);
+    amount = std::clamp(amount * gain, 0.0f, 1.0f);
+    return static_cast<uint8_t>(std::lround(amount * 127.0f));
   }
 
   // Ranks a bound texture by what the shader author called it (substring match, lowercased).
@@ -1470,11 +1610,66 @@ namespace dxvk {
   // if it equals the drop count, the guard is too strict.
   static uint32_t s_kenshiOgreB0Recoveries = 0;
   static uint32_t s_kenshiOgreCameraDisagreements = 0;
+  // V857: b0 recoveries that took the frame's established camera, and non-triangle draws rejected before the
+  // game-state detectors.
+  static uint32_t s_kenshiOgreFrameCameraReuses = 0;
+  static uint32_t s_kenshiEarlyNonTriangleRejects = 0;
 
-  // Every per-frame counter here is a TU static, so it is shared by every D3D11Rtx instance - and
-  // Kenshi creates ten D3D11 devices, each calling ResetCommandListState() from its own EndFrame. A
-  // device that renders nothing could zero the rendering device's counters mid-frame. Ownership goes
-  // to whichever instance accepts real scene draws and is re-asserted every frame.
+  // V858: offscreen-target draws rejected before stream capture, and recipe misses whose own b0 layouts proved the
+  // frame camera before generic projection discovery.
+  static uint32_t s_kenshiEarlyOffscreenRejects = 0;
+  static uint32_t s_kenshiCameraProofs = 0;
+
+  // V859: geometry-hash jobs that ran inline because they read no buffer bytes.
+  static uint32_t s_kenshiInlineHashJobs = 0;
+
+  // DX11_V285_OFFSCREEN_CAMERA_GATE's extent test. A colour target is the scene target when its extent is within 15%
+  // of the output's or the Remix scene viewport's, or has the same aspect at half the width or more. Before the
+  // output extent is known, nothing is offscreen.
+  static bool kenshiOffscreenTargetExtent(float width, float height, VkExtent2D output, VkExtent2D viewport) {
+    if (!(width > 0.0f && height > 0.0f && output.width > 0u && output.height > 0u))
+      return false;
+    const float aspect = width / height;
+    auto matches = [&](VkExtent2D ref) {
+      if (ref.width == 0u || ref.height == 0u)
+        return false;
+      const float refW = float(ref.width);
+      const float refH = float(ref.height);
+      if (std::abs(width - refW) <= 0.15f * refW && std::abs(height - refH) <= 0.15f * refH)
+        return true;
+      const float refAspect = refW / refH;
+      return std::abs(aspect - refAspect) <= 0.05f * refAspect && width >= 0.5f * refW;
+    };
+    return !matches(output) && !matches(viewport);
+  }
+
+  // V858: with Camera Before Discovery, the camera recipe store holds every shape a city frame uses.
+  static size_t kenshiCameraRecipeCapacity() {
+    return KenshiOptions::kenshiCpuCameraBeforeDiscovery() ? 4096u : 256u;
+  }
+
+  // DX11_V469_SHARED_COUNTER_OWNERSHIP: every per-frame counter in this file is a
+  // translation-unit static, deliberately - putting them in D3D11Rtx has killed
+  // builds twice by changing its cross-module layout. But they are therefore
+  // shared by EVERY D3D11Rtx instance in the process, and Kenshi creates TEN
+  // D3D11 devices (measured: ten `D3D11CoreCreateDevice: Using feature level`
+  // lines per run). Each instance owns a D3D11Rtx and each calls
+  // ResetCommandListState() from its own EndFrame, so a device that renders
+  // nothing can zero the rendering device's counters mid-frame - before its
+  // EndFrame ever reads them.
+  //
+  // This is almost certainly the V321/V325 mystery. Twice, routing the building
+  // families to object-space submission was reverted because `capAttempt`
+  // collapsed 122 -> 0 for the whole gameplay path, which a gate testing two
+  // shader names cannot possibly cause. A foreign reset produces exactly that
+  // reading, and "a second D3D11Rtx instance sharing the translation-unit
+  // counters" was listed then as an unexcluded candidate. It is no longer
+  // speculative: the device count is measured.
+  //
+  // So the counters must be attributed before anything is decided from them.
+  // Ownership is claimed by whichever instance actually accepts real scene draws
+  // and is re-asserted every frame, so a device teardown cannot leave it stranded
+  // for longer than the next rendered frame.
   static const D3D11Rtx* s_sceneStateOwner = nullptr;
   // Frame-camera publications made by this frame's draws. Load-bearing, not telemetry: the
   // inherited-reference breaker below treats "zero publications with refusals piling up" as a
@@ -1493,6 +1688,20 @@ namespace dxvk {
   // NAME - picking the wrong 4x4 here yields a plausible-looking but wrong camera.
   // Strict list: every spelling actually observed in Kenshi's shaders, plus the
   // `p`-prefixed variants of each, and nothing else.
+  static bool isKenshiFarmShader(const D3D11CommonShader* vs) {
+    return vs && vs->GetName() == "VS_ea1ef90a08e70f596e4bd94ddc2248da2f53e339";
+  }
+
+  // V846: birds.hlsl `HWInstancing_vs` (material HWBirds) draws every
+  // WILDLIFE_BIRDS record - the birds and the drones. Its $Params is cameraDir
+  // plus a camera-only `viewProjMatrix`; each bird's world transform is the
+  // per-instance TEXCOORD1-3 stream. That spelling is not on the camera list, so
+  // every draw kept the viewport fallback and was dropped on `fb`. Exact gate,
+  // as for farm_vs: the farm shadow shaders share the spelling.
+  static bool isKenshiBirdShader(const D3D11CommonShader* vs) {
+    return vs && vs->GetName() == "VS_f4def8e4beac7aca04dfb523cabed2a5b3874837";
+  }
+
   static bool isKenshiOgreWorldViewProjName(const std::string& name) {
     return name == "worldViewProj"        || name == "pWorldViewProj"
         || name == "worldViewProjMatrix"  || name == "pWorldViewProjMatrix";
@@ -1536,6 +1745,15 @@ namespace dxvk {
     // shaders that yielded NO layout - which is itself the answer when a family is
     // being dropped.
     result.shaderName = commonVs->GetName();
+
+    // V821: farm_vs builds world positions from plantData, using only the
+    // translation of worldMatrix. viewProjMatrix is already camera-only.
+    // Exact bytecode gate excludes both farm shadow shaders and other layouts.
+    if (isKenshiFarmShader(commonVs)) {
+      result.layouts[result.count++] = { 4176u, SIZE_MAX, SIZE_MAX, true };
+      result.debug = "farm_vs: viewProjMatrix@4176, plantData@0, world translation@4160";
+      return s_kenshiOgreB0LayoutCache.emplace(commonVs->GetBytecodeHash(), std::move(result)).first->second;
+    }
 
     const DxbcRdef* reflection = commonVs->GetReflection();
     if (reflection == nullptr || !reflection->isValid()) {
@@ -1607,7 +1825,8 @@ namespace dxvk {
       if (variable.size == kMatrixSize) {
         if (isKenshiOgreWorldViewProjName(variable.name)) {
           worldViewProjOffset = variable.offset;
-        } else if (isKenshiOgreCameraViewProjName(variable.name)) {
+        } else if (isKenshiOgreCameraViewProjName(variable.name)
+                || (isKenshiBirdShader(commonVs) && variable.name == "viewProjMatrix")) {
           // Not a world candidate under any reading, so keep it out of the
           // unrecognised-4x4 list below.
           cameraViewProjOffset = variable.offset;
@@ -2366,6 +2585,7 @@ namespace dxvk {
     struct KenshiOgreSameFrameCamera {
       const D3D11Rtx* owner = nullptr;
       uint32_t frame = UINT32_MAX;
+      uint64_t appFrame = ~uint64_t(0);
       Matrix4 worldToView;
       Matrix4 viewToProjection;
     };
@@ -2724,6 +2944,13 @@ namespace dxvk {
   D3D11Rtx::D3D11Rtx(D3D11DeviceContext* pContext)
     : m_context(pContext) {
     kenshi_telemetry::publish(KenshiOptions::kenshiTelemetry());
+#if DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT == 2
+    // DX11_V808: files were decided at launch from the config files alone.
+    if (kenshi_telemetry::fileOutputEnabled() != KenshiOptions::kenshiTelemetry())
+      Logger::warn(str::format("[Remix-DX11][telemetry] Project Telemetry resolved ",
+        KenshiOptions::kenshiTelemetry() ? "on" : "off", " but diagnostic files are ",
+        kenshi_telemetry::fileOutputEnabled() ? "on" : "off", " until restart (read at launch)"));
+#endif
     kenshi_executable::installBloodLimit(); native_camera_audit::install();
   }
 
@@ -3072,6 +3299,11 @@ namespace dxvk {
     s_rasterDropCensus.clear();
     s_kenshiOgreB0Recoveries = 0;
     s_kenshiOgreCameraDisagreements = 0;
+    s_kenshiOgreFrameCameraReuses = 0;
+    s_kenshiEarlyNonTriangleRejects = 0;
+    s_kenshiEarlyOffscreenRejects = 0;
+    s_kenshiCameraProofs = 0;
+    s_kenshiInlineHashJobs = 0;
     // Per-frame, alongside the counters it is read with.
     s_refUpdateCount = 0;
 
@@ -3144,7 +3376,9 @@ namespace dxvk {
       KENSHI_DIAGNOSTIC_INFO("[D3D11Rtx][kenshi-ogre] Capturing internal RTX debug images at verified scene composite boundary");
 
     terrain_restore::demand(m_context, terrain_restore::Reason::Injection);
-    m_context->EmitCs([compositeTarget, captureDebugImages, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
+    const auto fogFrame = kenshi_fog::Store::get().capture(GetReflexFrameId());
+    m_context->EmitCs([compositeTarget, captureDebugImages, fogFrame, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
+      kenshi_fog::Store::get().publish(fogFrame);
       if (captureDebugImages)
         RtxContext::triggerScreenshot(true);
       static_cast<RtxContext*>(ctx)->injectRTX(reflexFrameId, compositeTarget);
@@ -5731,7 +5965,8 @@ namespace dxvk {
       if (ogreInstancedVs != nullptr) {
         const std::string& ogreInstancedName = ogreInstancedVs->GetName();
         if (ogreInstancedName == "VS_40717da803ff1bccf9610d663b53cddad8717bcf"
-         || ogreInstancedName == "VS_e2ba1ed9d8561712cfaf8578cfac3a7e630f8fb9")
+         || ogreInstancedName == "VS_e2ba1ed9d8561712cfaf8578cfac3a7e630f8fb9"
+         || isKenshiBirdShader(ogreInstancedVs))
           canCaptureExactInstances = false;
       }
     }
@@ -6429,6 +6664,35 @@ namespace dxvk {
     if (paletteOffset + size_t(declaredBones) * kKenshiOgreBoneBytes > readableEnd)
       return false;
 
+    // V841: OGRE uploads the same palette for every submesh that shares a mesh's
+    // blend-index map, and Kenshi shares one skeleton across a character's parts,
+    // so identical raw palettes recur many times per frame. Convert each distinct
+    // one once: the result below depends only on these bytes and the bone count.
+    struct CachedPalette {
+      XXH64_hash_t key = 0;
+      bool valid = false;
+      std::vector<Matrix4> bones;
+      uint32_t numBones = 0;
+      XXH64_hash_t boneHash = 0;
+    };
+    static thread_local std::array<CachedPalette, 64> s_paletteCache;
+    const XXH64_hash_t paletteKey = XXH3_64bits_withSeed(ptr + paletteOffset,
+      size_t(declaredBones) * kKenshiOgreBoneBytes, declaredBones) | 1u;
+    // V859: the key's low bit is forced on to mark a filled slot, so the slot index comes from the bits above it.
+    CachedPalette& cached = s_paletteCache[(paletteKey >> 1) & 63u];
+    if (cached.key == paletteKey) {
+      if (!cached.valid)
+        return false;
+      outSkinning.pBoneMatrices = cached.bones;
+      outSkinning.numBones = cached.numBones;
+      outSkinning.minBoneIndex = 0;
+      outSkinning.numBonesPerVertex = 0;  // set by the caller from the IA layout
+      outSkinning.boneHash = cached.boneHash;
+      return true;
+    }
+    cached.key = paletteKey;
+    cached.valid = false;
+
     std::vector<Matrix4> bones(declaredBones, Matrix4());
     uint32_t placed = 0;
     uint32_t lastValid = 0;
@@ -6479,6 +6743,10 @@ namespace dxvk {
     outSkinning.minBoneIndex = 0;
     outSkinning.numBonesPerVertex = 0;  // set by the caller from the IA layout
     outSkinning.computeHash();
+    cached.valid = true;
+    cached.bones = outSkinning.pBoneMatrices;
+    cached.numBones = outSkinning.numBones;
+    cached.boneHash = outSkinning.boneHash;
     return true;
   }
 
@@ -7282,6 +7550,8 @@ namespace dxvk {
     return true;
   }
 
+  #include "d3d11_kenshi_farm.inl"
+  #include "d3d11_kenshi_terrain_probe.inl"
   #include "d3d11_ogre_candidates.inl"
   #include "d3d11_camera_recipe.inl"
 
@@ -7523,6 +7793,41 @@ namespace dxvk {
         && it != camera_recipe::entries.end() && it->second.shape == cameraRecipeShape) {
         skipProjectionDiscovery = camera_recipe::provesCurrentCamera(it->second, m_context->m_state,
           s_kenshiOgreSameFrameCamera.viewToProjection * s_kenshiOgreSameFrameCamera.worldToView);
+      }
+      // V858: without a usable recipe, try the frame camera through the draw's own reflected b0 layouts, in b0
+      // recovery's order, with the recipe's own proof. A proof skips generic discovery as a recipe hit does and
+      // becomes this shape's recipe. b0 recovery still decomposes the draw, and a failure there retries the full path.
+      if (!skipProjectionDiscovery && KenshiOptions::kenshiCpuCameraBeforeDiscovery()
+       && projSlot == UINT32_MAX && s_refUpdateCount > 0
+       && s_kenshiOgreSameFrameCamera.owner == this
+       && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId()) {
+        const D3D11CommonShader* proofVs = m_context->m_state.vs.shader != nullptr
+          ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
+        const KenshiOgreLayoutRead proofRead(kenshiOgreReflectionLayoutsEnabled() ? proofVs : nullptr);
+        const auto& proofLayouts = proofRead.get();
+        const Matrix4 frameCombined =
+          s_kenshiOgreSameFrameCamera.viewToProjection * s_kenshiOgreSameFrameCamera.worldToView;
+        // The proof reads only the layout and conventions, so the shape is copied in once, on success.
+        camera_recipe::Recipe candidate {};
+        for (uint32_t i = 0; i < proofLayouts.count && !skipProjectionDiscovery; ++i) {
+          for (const bool columnMajor : { true, false }) {
+            for (const bool worldFirst : { false, true }) {
+              if (skipProjectionDiscovery)
+                break;
+              candidate.layout = proofLayouts.layouts[i];
+              candidate.columnMajor = columnMajor;
+              candidate.worldFirst = worldFirst;
+              if (!camera_recipe::provesCurrentCamera(candidate, m_context->m_state, frameCombined))
+                continue;
+              skipProjectionDiscovery = true;
+              ++s_kenshiCameraProofs;
+              candidate.shape = cameraRecipeShape;
+              if (camera_recipe::entries.size() >= kenshiCameraRecipeCapacity())
+                camera_recipe::entries.erase(camera_recipe::entries.begin());
+              camera_recipe::entries.insert_or_assign(cameraRecipeHash, std::move(candidate));
+            }
+          }
+        }
       }
       if (skipProjectionDiscovery && terrain_profile::cityVerifyRemaining) {
         --terrain_profile::cityVerifyRemaining; ++terrain_profile::cityVerified;
@@ -8003,6 +8308,110 @@ namespace dxvk {
         if (ptr != nullptr) {
           const bool conventions[] = { true, false };
           bool recovered = false;
+          // V857: every draw of a frame is drawn with the frame's camera. A draw whose worldViewProj, with its own
+          // world factored out, already equals the established projection * view takes that camera instead of
+          // rebuilding it. Layouts, conventions and products go in the search's order, the search's recomposition
+          // tolerance applies, and a draw that matches none of them runs the search below unchanged.
+          if (KenshiOptions::kenshiCpuFrameCameraReuse()
+           && s_kenshiOgreSameFrameCamera.owner == this
+           && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId()
+           && !(s_refUpdateCount == 0u && s_kenshiOgreCameraDisagreements >= 8u)) {
+            const Matrix4 frameCombined =
+              s_kenshiOgreSameFrameCamera.viewToProjection * s_kenshiOgreSameFrameCamera.worldToView;
+            for (uint32_t b0LayoutIndex = 0; b0LayoutIndex < b0LayoutCount && !recovered; ++b0LayoutIndex) {
+              const KenshiOgreB0Layout& b0Layout = b0Layouts[b0LayoutIndex];
+              const size_t b0MatrixEnd =
+                (b0Layout.worldMatrixOffset == SIZE_MAX
+                  ? b0Layout.worldViewProjOffset
+                  : std::max(b0Layout.worldViewProjOffset, b0Layout.worldMatrixOffset)) + 64u;
+              if (bindingBase + b0MatrixEnd > bindingEnd || bindingBase + b0MatrixEnd > bufferSize)
+                continue;
+              if (b0Layout.worldOffsetVecOffset != SIZE_MAX
+               && (bindingBase + b0Layout.worldOffsetVecOffset + 12u > bindingEnd
+                || bindingBase + b0Layout.worldOffsetVecOffset + 12u > bufferSize))
+                continue;
+              for (bool columnMajor : conventions) {
+                const Matrix4 worldViewProj = readMatrixWithConvention(
+                  ptr, bindingBase + b0Layout.worldViewProjOffset, bufferSize, columnMajor);
+                Matrix4 world = b0Layout.worldMatrixOffset == SIZE_MAX
+                  ? Matrix4()
+                  : readMatrixWithConvention(
+                      ptr, bindingBase + b0Layout.worldMatrixOffset, bufferSize, columnMajor);
+                if (b0Layout.worldOffsetVecOffset != SIZE_MAX) {
+                  const float* offsetVec = reinterpret_cast<const float*>(
+                    ptr + bindingBase + b0Layout.worldOffsetVecOffset);
+                  if (!std::isfinite(offsetVec[0]) || !std::isfinite(offsetVec[1])
+                   || !std::isfinite(offsetVec[2]))
+                    continue;
+                  world[3][0] += offsetVec[0];
+                  world[3][1] += offsetVec[1];
+                  world[3][2] += offsetVec[2];
+                }
+                if (!isFiniteMatrix(worldViewProj) || !isAffineMatrix(world))
+                  continue;
+                const Matrix4 inverseWorld = inverseAffine(world);
+                if (!isFiniteMatrix(inverseWorld))
+                  continue;
+                const Matrix4 products[] = { worldViewProj * inverseWorld, inverseWorld * worldViewProj };
+                for (uint32_t product = 0; product < 2u && !recovered; ++product) {
+                  const Matrix4& combinedRaw = products[product];
+                  const float depthRowLength = std::sqrt(
+                      combinedRaw[0][3] * combinedRaw[0][3]
+                    + combinedRaw[1][3] * combinedRaw[1][3]
+                    + combinedRaw[2][3] * combinedRaw[2][3]);
+                  if (!std::isfinite(depthRowLength) || depthRowLength < 1.0e-5f)
+                    continue;
+                  const Matrix4 combined = combinedRaw * (1.0f / depthRowLength);
+                  float maxReference = 1.0f;
+                  float maxDifference = 0.0f;
+                  for (uint32_t column = 0; column < 4; ++column) {
+                    for (uint32_t row = 0; row < 4; ++row) {
+                      maxReference = std::max(maxReference, std::abs(combined[column][row]));
+                      maxDifference = std::max(maxDifference,
+                        std::abs(frameCombined[column][row] - combined[column][row]));
+                    }
+                  }
+                  if (!(maxDifference <= 0.002f * maxReference))
+                    continue;
+                  const Matrix4 view = s_kenshiOgreSameFrameCamera.worldToView;
+                  const Matrix4 projection = s_kenshiOgreSameFrameCamera.viewToProjection;
+                  ++s_kenshiOgreB0Recoveries;
+                  ++s_kenshiOgreFrameCameraReuses;
+                  terrain_profile::count(terrain_profile::OgreRecovered);
+                  if (b0Layout.worldMatrixOffset == SIZE_MAX) {
+                    s_kenshiOgreIdentityWorldProof.owner = this;
+                    s_kenshiOgreIdentityWorldProof.frame = m_context->m_device->getCurrentFrameId();
+                    s_kenshiOgreIdentityWorldProof.proven = true;
+                  }
+                  transforms.objectToWorld = world;
+                  transforms.worldToView = view;
+                  transforms.objectToView = view * world;
+                  transforms.viewToProjection = projection;
+                  transforms.cameraRelativeView = false;
+                  transforms.usedViewportFallbackProjection = false;
+                  kenshiOgreObjectToWorld = world;
+                  kenshiOgreWorldToView = view;
+                  kenshiOgreViewToProjection = projection;
+                  // The camera is already this frame's; a layout that may establish it re-confirms it.
+                  if (b0Layout.worldMatrixOffset != SIZE_MAX || b0Layout.identityWorldProven) {
+                    ++s_refUpdateCount;
+                    s_kenshiOgreSameFrameCamera.appFrame = GetReflexFrameId();
+                  }
+                  viewCacheHit = true;
+                  kenshiOgreCameraRecovered = true;
+                  recovered = true;
+                  if (recipeCandidate && !skipProjectionDiscovery) {
+                    if (camera_recipe::entries.size() >= kenshiCameraRecipeCapacity())
+                      camera_recipe::entries.erase(camera_recipe::entries.begin());
+                    camera_recipe::entries.insert_or_assign(cameraRecipeHash, camera_recipe::Recipe {
+                      cameraRecipeShape, b0Layout, columnMajor, product == 1u });
+                  }
+                }
+                if (recovered)
+                  break;
+              }
+            }
+          }
           for (uint32_t b0LayoutIndex = 0;
                b0LayoutIndex < b0LayoutCount && !recovered;
                ++b0LayoutIndex) {
@@ -8263,6 +8672,7 @@ namespace dxvk {
                       ++s_refUpdateCount;
 
                       s_kenshiOgreSameFrameCamera.owner = this;
+                      s_kenshiOgreSameFrameCamera.appFrame = GetReflexFrameId();
                       s_kenshiOgreSameFrameCamera.frame =
                         m_context->m_device->getCurrentFrameId();
                       s_kenshiOgreSameFrameCamera.worldToView = view;
@@ -8283,7 +8693,8 @@ namespace dxvk {
                     kenshiOgreCameraRecovered = true;
                     recovered = true;
                     if (recipeCandidate && !skipProjectionDiscovery) {
-                      if (camera_recipe::entries.size() >= 256) camera_recipe::entries.erase(camera_recipe::entries.begin());
+                      if (camera_recipe::entries.size() >= kenshiCameraRecipeCapacity())
+                        camera_recipe::entries.erase(camera_recipe::entries.begin());
                       camera_recipe::entries.insert_or_assign(cameraRecipeHash, camera_recipe::Recipe {
                         cameraRecipeShape, b0Layout, columnMajor, &combinedRaw == &combinedCandidates[1] });
                     }
@@ -9625,22 +10036,9 @@ namespace dxvk {
     // false, previous behavior).
     if (renderTargetWidth > 0.0f && renderTargetHeight > 0.0f
      && m_lastOutputExtent.width > 0u && m_lastOutputExtent.height > 0u) {
-      const float rtAspect = renderTargetWidth / renderTargetHeight;
-      auto matchesSceneExtent = [&](VkExtent2D ref) -> bool {
-        if (ref.width == 0u || ref.height == 0u)
-          return false;
-        const float refW = float(ref.width);
-        const float refH = float(ref.height);
-        if (std::abs(renderTargetWidth - refW) <= 0.15f * refW
-         && std::abs(renderTargetHeight - refH) <= 0.15f * refH)
-          return true;
-        const float refAspect = refW / refH;
-        return std::abs(rtAspect - refAspect) <= 0.05f * refAspect
-            && renderTargetWidth >= 0.5f * refW;
-      };
-      transforms.offscreenRenderTarget =
-        !matchesSceneExtent(m_lastOutputExtent)
-        && !matchesSceneExtent(m_lastRemixViewportExtent);
+      // V858: the same test also rejects these draws early in SubmitDraw.
+      transforms.offscreenRenderTarget = kenshiOffscreenTargetExtent(
+        renderTargetWidth, renderTargetHeight, m_lastOutputExtent, m_lastRemixViewportExtent);
 
       // DX11_V286_EMULATOR_INTERNAL_RENDER: emulators draw the guest scene
       // into an internal-resolution framebuffer (EFB/GS/GE target) whose
@@ -9936,7 +10334,7 @@ namespace dxvk {
 
   Future<GeometryHashes> D3D11Rtx::ComputeGeometryHashes(
       const RasterGeometry& geo, uint32_t vertexCount,
-      uint32_t hashStartVertex, uint32_t hashVertexCount) const {
+      uint32_t hashStartVertex, uint32_t hashVertexCount, bool hashPositionShadow) const {
     terrain_profile::Scope terrainCpuHash(terrain_profile::Stage::Hash);
 
     const void* posData = geo.positionBuffer.mapPtr(geo.positionBuffer.offsetFromSlice());
@@ -9953,9 +10351,15 @@ namespace dxvk {
     DxvkBuffer* tcBuf  = geo.texcoordBuffer.defined() ? geo.texcoordBuffer.buffer().ptr() : nullptr;
     DxvkBuffer* idxBuf = geo.indexBuffer.defined()    ? geo.indexBuffer.buffer().ptr()    : nullptr;
 
+    // V859: with no CPU-readable bytes the job only combines values computed below, so it runs inline, with no
+    // pins (nothing is read through them), no queue push and no worker wake-up.
+    const bool inlineHashes = KenshiOptions::kenshiCpuInlineHashes() && !posData && !tcData && !idxData;
+    const bool pinned = !inlineHashes;
+    if (pinned) {
     if (posBuf) { posBuf->incRef(); posBuf->acquire(DxvkAccess::Read); }
     if (tcBuf)  { tcBuf->incRef();  tcBuf->acquire(DxvkAccess::Read);  }
     if (idxBuf) { idxBuf->incRef(); idxBuf->acquire(DxvkAccess::Read); }
+    }
 
     const uint32_t posStride = geo.positionBuffer.stride();
     const uint32_t tcStride  = geo.texcoordBuffer.defined() ? geo.texcoordBuffer.stride() : 0u;
@@ -10030,21 +10434,60 @@ namespace dxvk {
           0, geo.indexCount, geo.indexCount, indexType, 0x494eu);
       }
     }
+    // DX11_V833_KENSHI_SKINNED_POSITION_CONTENT: Kenshi's character editor
+    // rewrites a skinned body's DEFAULT vertex buffer in place, every frame a
+    // slider moves (V832 probe: one buffer, shadowRev 18,19,20... with position
+    // and normal writes pending). The pointer/cookie identity below cannot see
+    // that, and with a still pose the BLAS was never refit: the face froze. For
+    // skinned layouts, mix in the CPU shadow of the drawn positions; it is
+    // rehashed only when the buffer's write revision changes.
+    XXH64_hash_t shadowPositionHash = 0;
+    if (hashPositionShadow && !posData && posBuf && posStride) {
+      const VkFormat posFormat = geo.positionBuffer.vertexFormat();
+      const uint32_t posElementBytes = positionElementBytes(posFormat);
+      const size_t posShadowLength = posLength > posOffset ? posLength - posOffset : 0;
+      // V834: the WHOLE drawn range, not hashVertexCount. That is capped at
+      // kMaxHashedVertices = 1024 to bound per-draw CPU, and the face of a
+      // 15-17k vertex body lies past it, so V833 rehashed an unchanged prefix on
+      // every rewrite (V833 run 19836: 397 rewrites, no identity change). This
+      // hash is cached per buffer write revision, so the full range costs one
+      // pass per rewrite, not per draw.
+      const uint32_t shadowVertices = posShadowLength >= posElementBytes
+        ? uint32_t(std::min<size_t>((posShadowLength - posElementBytes) / posStride + 1u, UINT32_MAX)) : 0u;
+      const uint32_t first = std::min(hashStartVertex, shadowVertices);
+      const uint32_t count = std::min(std::max(vertexCount, hashVertexCount), shadowVertices - first);
+      if (posElementBytes && posShadowLength && count) {
+        for (const auto& binding : m_context->m_state.ia.vertexBuffers) {
+          if (binding.buffer != nullptr && binding.buffer->GetBuffer().ptr() == posBuf) {
+            const uint64_t offset = uint64_t(geo.positionBuffer.offset()) + posOffset;
+            const void* shadow = binding.buffer->GetVertexShadow(offset, posShadowLength);
+            shadowPositionHash = cachedShadowAttributeHash(binding.buffer.ptr(),
+              m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE,
+              shadow_geometry::TexcoordHash, offset, shadow, posShadowLength, posStride, posElementBytes,
+              first, count, first + count, static_cast<uint32_t>(posFormat), 0x504fu);
+            break;
+          }
+        }
+      }
+    }
+
     // Content-derived identity for CPU-unreadable buffers (set at creation
     // from initial data). Stable across runs and GPU vendors, unlike the
     // pointer-based fallback below.
     const uint64_t posCookie = posBuf ? posBuf->contentCookie() : 0ull;
 
-    const int profileWorkerGroup = terrain_profile::enabled() && terrain_profile::state.group < 2
+    // Inline work already counts in this scope's own time, so it is not counted again as worker time.
+    const int profileWorkerGroup = pinned && terrain_profile::enabled() && terrain_profile::state.group < 2
       ? int(terrain_profile::state.group) : -1;
-    auto future = m_pGeometryWorkers->Schedule([posData, tcData, idxData, profileWorkerGroup,
+    if (inlineHashes) ++s_kenshiInlineHashJobs;
+    auto job = [posData, tcData, idxData, profileWorkerGroup, pinned,
                                          posBuf, tcBuf, idxBuf,
                                          posStride, tcStride, idxStride,
                                          posLength, tcLength, idxLength,
                                          vertexCount, indexCount = geo.indexCount,
                                          posOffset, posCookie,
                                          tcFormat, tcElementBytes, idxElementBytes, indexType,
-                                         shadowTexcoordHash, shadowIndexHash,
+                                         shadowTexcoordHash, shadowIndexHash, shadowPositionHash,
                                          hashStartVertex, hashVertexCount,
                                          descHash, layoutHash]() -> GeometryHashes {
       terrain_profile::WorkerScope terrainCpuWorker(profileWorkerGroup);
@@ -10090,6 +10533,11 @@ namespace dxvk {
           posHash = XXH3_64bits_withSeed(&vertexCount, sizeof(vertexCount), posHash);
           hashes[HashComponents::VertexPosition] = posHash;
         }
+        // V833: skinned only (zero otherwise), so all other identities are unchanged.
+        if (shadowPositionHash != 0) {
+          hashes[HashComponents::VertexPosition] = XXH3_64bits_withSeed(&shadowPositionHash,
+            sizeof(shadowPositionHash), hashes[HashComponents::VertexPosition]);
+        }
       }
 
       // These identities are independent of whether POSITION is CPU-readable.
@@ -10105,16 +10553,21 @@ namespace dxvk {
       hashes.precombine();
 
       // Release buffer pins â€” allow slice recycling again.
+      if (pinned) {
       if (posBuf) { posBuf->release(DxvkAccess::Read); posBuf->decRef(); }
       if (tcBuf)  { tcBuf->release(DxvkAccess::Read);  tcBuf->decRef();  }
       if (idxBuf) { idxBuf->release(DxvkAccess::Read); idxBuf->decRef(); }
+      }
 
       return hashes;
-    });
+    };
+    auto future = inlineHashes
+      ? m_pGeometryWorkers->RunInline(std::move(job))
+      : m_pGeometryWorkers->Schedule(std::move(job));
 
     // If the worker queue was full, the lambda never runs â€” release pins now
     // to prevent a VRAM leak (incRef/acquire above would never be undone).
-    if (!future.valid()) {
+    if (pinned && !future.valid()) {
       if (posBuf) { posBuf->release(DxvkAccess::Read); posBuf->decRef(); }
       if (tcBuf)  { tcBuf->release(DxvkAccess::Read);  tcBuf->decRef();  }
       if (idxBuf) { idxBuf->release(DxvkAccess::Read); idxBuf->decRef(); }
@@ -10150,8 +10603,14 @@ namespace dxvk {
 
         static std::mutex sInteriorSeenMutex;
         static std::unordered_set<std::string> sInteriorSeen;
-        std::lock_guard<std::mutex> lock(sInteriorSeenMutex);
-        if (sInteriorSeen.size() < 32u && sInteriorSeen.insert(commonPs->GetName()).second) {
+        // V860: a shader that has been through the log-once insert on this thread skips the lock. The set stays the
+        // cross-thread record of what was logged, so the same shaders are logged as before.
+        KenshiInteriorClipEntry* seenEntry = kenshiInteriorClipEntry(commonPs);
+        const bool clipSeen = seenEntry != nullptr && seenEntry->clipLogged;
+        if (seenEntry != nullptr) seenEntry->clipLogged = true;
+        std::unique_lock<std::mutex> lock(sInteriorSeenMutex, std::defer_lock);
+        if (!clipSeen) lock.lock();
+        if (!clipSeen && sInteriorSeen.size() < 32u && sInteriorSeen.insert(commonPs->GetName()).second) {
           KENSHI_DIAGNOSTIC_INFO(str::format(
             "[D3D11Rtx][interior] clip-eligible ps=", commonPs->GetName(),
             " slot=t", clipSlot,
@@ -10166,8 +10625,13 @@ namespace dxvk {
         // match; dump the names so the two can be told apart.
         static std::mutex sInteriorMissMutex;
         static std::unordered_set<std::string> sInteriorMissSeen;
-        std::lock_guard<std::mutex> lock(sInteriorMissMutex);
-        if (sInteriorMissSeen.size() < 8u && sInteriorMissSeen.insert(commonPs->GetName()).second) {
+        // V860: as above, for the shaders without a clip slot.
+        KenshiInteriorClipEntry* missEntry = kenshiInteriorClipEntry(commonPs);
+        const bool missSeen = missEntry != nullptr && missEntry->missLogged;
+        if (missEntry != nullptr) missEntry->missLogged = true;
+        std::unique_lock<std::mutex> lock(sInteriorMissMutex, std::defer_lock);
+        if (!missSeen) lock.lock();
+        if (!missSeen && sInteriorMissSeen.size() < 8u && sInteriorMissSeen.insert(commonPs->GetName()).second) {
           std::string names;
           for (uint32_t sl = 0; sl < kInteriorProbeSlots; ++sl) {
             const std::string& n = getTextureResourceName(commonPs, sl);
@@ -10423,6 +10887,29 @@ namespace dxvk {
         continue;
       if (preSrv->GetResourceType() != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
         continue;
+      // DX11_V833_ALBEDO_SIZE_REFERENCE: a normal map is never the albedo a stub
+      // stands in for, so it must not be the size reference. Kenshi's dyeable
+      // armour (skin.hlsl, FS_1a824d9d) binds `nothing.dds` (16x16, black,
+      // alpha 0) as $diffuseMap and takes its look from colorMap/color1/color2;
+      // against its 2048 $normalMap the -25 below sank the real albedo under
+      // the -20 normal and the item rendered as its normal map (V832 probe:
+      // `won=t1 $normalMap score=31 2048x2048 diffuseSlots: t0 $diffuseMap 16x16`).
+      // V838: nor are data maps or global noise. objects.hlsl (FS_9c57780d, a
+      // building door; FS_df0c846c) binds base_map/base_normal/metal_map/dustNoise;
+      // a small base_map sank under the -25 against metal_map or the world-space
+      // dustNoise and the door rendered its normal map (capture f=57990, draw 703,
+      // albedoSlot=1). Only colour-capable slots may define "orders of magnitude
+      // smaller"; V424's case ($headDiffuseMap, hair, vest) is unchanged.
+      {
+        static const char* const kNotSizeReference[] = {
+          "normal", "bump", "noise", "metal", "gloss", "rough", "spec", "height", "displac", "occlus" };
+        const std::string& preName = getTextureResourceProfile(commonPs).lowerName(slot);
+        bool excluded = false;
+        for (const char* token : kNotSizeReference)
+          excluded = excluded || preName.find(token) != std::string::npos;
+        if (excluded)
+          continue;
+      }
       const Rc<DxvkImageView> preView = preSrv->GetImageView();
       if (preView == nullptr || preView->image() == nullptr)
         continue;
@@ -11420,9 +11907,21 @@ namespace dxvk {
             glossReflection->findBinding(DxbcResourceKind::Texture, slot);
           if (binding == nullptr)
             continue;
-          // The primary set only; `metalMap2` belongs to the second material set. `$metalMap` with the dollar
-          // is creature.hlsl's DXT5nm marker, not a metal map, and is excluded.
-          if (binding->name != "metal_map" && binding->name != "metalMap")
+          // The primary set only. `metalMap2` is the second material set, which
+          // the game blends in by vertex-colour alpha and Remix has no slot for
+          // - the same limitation the normal-map path already accepts for
+          // `normalMap2`.
+          //
+          // DX11_V829 CORRECTION: `$metalMap` IS creature.hlsl's metal map -
+          // its DXBC writes t2.r straight into the G-buffer metal channel
+          // (`mov o0.z, r0.x`). It is ALSO what identifies that family's DXT5nm
+          // normals, which is a separate use and unaffected. And triplanar.hlsl
+          // calls its map `$metalness_map`. Both compared as exact strings
+          // before, so creatures and every triplanar feature (ore nodes, rocks)
+          // lost their metalness: [kenshi-gloss] logged metalMap=0 for all four.
+          if (!resourceNameIs(binding->name, "metal_map")
+           && !resourceNameIs(binding->name, "metalMap")
+           && !resourceNameIs(binding->name, "metalness_map"))
             continue;
 
           D3D11ShaderResourceView* metalSrv = ps.shaderResources.views[slot].ptr();
@@ -11544,9 +12043,20 @@ namespace dxvk {
           terrain_dependencies::publishWetness(
             kenshiWetness[0], kenshiWaterHeight[0],
             m_context->m_device->getCurrentFrameId());
+          // DX11_V829: the terrain absorbance that rides with it.
+          terrain_dependencies::publishAbsorbance(
+            ps.constantBuffers[0], commonPs, m_context->m_device->getCurrentFrameId());
 
-          // Log the published global value once per change (every shader reports the same value), so a whole
-          // session of weather fits in the cap.
+          // DX11_V544: log the GLOBAL value once per change, not once per
+          // shader per change. V541's per-subject form was right for finding the
+          // 282.174 outlier - it needed to name the guilty shader - but now that
+          // the outlier is gone all 42 shaders report the SAME value at the same
+          // instant, so a per-shader trail spends 42 lines saying one thing.
+          // V543's run burned its 200-line cap two minutes into a six-minute run
+          // and never showed the peak, which was the one number that mattered.
+          //
+          // Tracking the published global instead makes each line new
+          // information, so a whole session of weather fits well inside the cap.
           {
             static float sLastWetness = -1.0f;
             static uint32_t sWetnessLines = 0;
@@ -12120,6 +12630,7 @@ namespace dxvk {
   }
 
   #include "d3d11_prepared_terrain.inl"
+  #include "d3d11_vram_census.inl"
 
   bool material_reuse::sameOutput(const LegacyMaterialData& a, const LegacyMaterialData& b) {
     auto output = [](const LegacyMaterialData& m) {
@@ -12159,6 +12670,7 @@ namespace dxvk {
     if (material_probe_front::armed && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
       material_probe_front::beginDraw(materialProbeEmit);
       material_probe_front::uvFailure = "not-attempted";
+      material_probe_front::constructionCache = {};
     }
     // Publish before any accepted camera/geometry/light work, including prepared
     // draw reuse. Recheck the cheap native getter on draws; emit only at the
@@ -12300,14 +12812,70 @@ namespace dxvk {
       }
     }
 
-    // Harvest the game's sun state before any rejection path can drop the draw carrying it. Two draws are
-    // needed because the two sun vectors differ:
-    //  - the deferred sun/ambient composite (`main_fs`) carries `sunColour` (rgb + w intensity) and
-    //    `ambientParams`, but its `sunDirection` is horizon-clamped (y == 0 at sunset and at midnight);
-    //  - the SkyX draws carry the unclamped direction as `sunDirectionReal` (or SkyX's `uLightDir`).
-    // Both are world-space, Y-up and point toward the sun. Matched by constant name, so every shadow
-    // permutation of the composite (NoShadow/RTW/CSM) and every SkyX variant is covered. TU statics only.
-    if (RtxOptions::kenshiSunDrive()) {
+    // V857: the detectors below read named cbuffer 0 constants and do nothing for a shader that declares none of
+    // their required names, so each runs only for shaders that declare them. A non-triangle draw whose shaders feed
+    // no detector is rejected here, where the topology check further down would reject it anyway.
+    using DetectorName = D3D11NamedConstantProfile::DetectorName;
+    const bool classifyShaders = KenshiOptions::kenshiCpuShaderClassification();
+    const uint32_t detectorPs = classifyShaders ? kenshiDetectorNames(m_context->m_state.ps.shader != nullptr
+      ? m_context->m_state.ps.shader->GetCommonShader() : nullptr) : ~0u;
+    const uint32_t detectorVs = classifyShaders ? kenshiDetectorNames(m_context->m_state.vs.shader != nullptr
+      ? m_context->m_state.vs.shader->GetCommonShader() : nullptr) : ~0u;
+    constexpr uint32_t kSunDirectionNames = (1u << DetectorName::SunDirectionReal) | (1u << DetectorName::LightDir);
+    constexpr uint32_t kSunPsNames = (1u << DetectorName::SunColour) | (1u << DetectorName::DensityOffset)
+      | kSunDirectionNames;
+    constexpr uint32_t kFogVolumeNames = (1u << DetectorName::VolumeColour) | (1u << DetectorName::VolumeDensity)
+      | (1u << DetectorName::VolumeFarClip);
+    constexpr uint32_t kFogNames = (1u << DetectorName::FogColour) | (1u << DetectorName::FogDensity);
+    constexpr uint32_t kLightNames = (1u << DetectorName::LightDiffuse) | (1u << DetectorName::LightFalloff)
+      | (1u << DetectorName::LightPosition) | (1u << DetectorName::LightPower) | (1u << DetectorName::LightView);
+    const bool sunDetector = (detectorPs & kSunPsNames) != 0u || (detectorVs & kSunDirectionNames) != 0u;
+    const bool fogVolumeDetector = (detectorPs & kFogVolumeNames) == kFogVolumeNames;
+    const bool fogDetector = (detectorPs & kFogNames) == kFogNames;
+    const bool lightDetector = (detectorPs & kLightNames) == kLightNames;
+    if (classifyShaders && !sunDetector && !fogVolumeDetector && !fogDetector && !lightDetector) {
+      const D3D11_PRIMITIVE_TOPOLOGY earlyTopology = m_context->m_state.ia.primitiveTopology;
+      const D3D11CommonShader* earlyVs = m_context->m_state.vs.shader != nullptr
+        ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
+      // The interior helper volume is counted before the topology check, so it always takes the long path.
+      const bool interiorHelperVs = earlyVs != nullptr
+        && earlyVs->GetName() == "VS_1d5629466790d1cc5b0f7b12d6ffe2175cece648";
+      if (earlyTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+       && earlyTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && !interiorHelperVs) {
+        ++m_submitRejectStats.total;
+        s_processWideSubmittedDraws.fetch_add(1u, std::memory_order_relaxed);
+        ++m_submitRejectStats.nonTriangleTopology;
+        ++s_kenshiEarlyNonTriangleRejects;
+        return;
+      }
+    }
+
+    // DX11_V444_KENSHI_SUN: harvest the game's own sun state before any
+    // rejection path can drop the draw that carries it.
+    //
+    // Kenshi is a deferred renderer and every lighting quantity this bridge has
+    // been synthesising is a named constant on a draw we already see. Two
+    // different draws are needed, because the two sun vectors are NOT the same:
+    //
+    //  - the deferred sun/ambient composite (`main_fs`) carries `sunColour`
+    //    (rgb + w intensity) and `ambientParams`, but its `sunDirection` is
+    //    HORIZON-CLAMPED: measured y == 0.0 at sunset AND at midnight while the
+    //    azimuth keeps turning, so it cannot drive elevation.
+    //  - the SkyX draws carry the unclamped direction as `sunDirectionReal`
+    //    (or SkyX's own `uLightDir`): measured [-0.828, -0.330, -0.454] at
+    //    night, i.e. 19 degrees below the horizon.
+    //
+    // Both are world-space, Y-up, and point TOWARD the sun (`objects.hlsl`
+    // writes world-space normals into the G-buffer, and `main_fs` uses
+    // sunDirection directly as the punctual light's surface->light vector).
+    // Matched by CONSTANT NAME rather than shader hash so all three shadow
+    // permutations of the composite (NoShadow/RTW/CSM) and every SkyX variant
+    // are covered by one rule.
+    //
+    // Class-layout rule: this state lives in translation-unit statics, never in
+    // D3D11Rtx members - adding data members to that class has silently killed
+    // two builds.
+    if (RtxOptions::kenshiSunDrive() && sunDetector) {
       const D3D11CommonShader* sunPs = m_context->m_state.ps.shader != nullptr
         ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
       const D3D11CommonShader* sunVs = m_context->m_state.vs.shader != nullptr
@@ -12325,22 +12893,12 @@ namespace dxvk {
          && readNamedConstant(sunPsCb[0], sunPs, "envColour", envColour, 4u)
          && readNamedConstant(sunPsCb[0], sunPs, "worldSize", worldSize, 4u)
          && readNamedConstant(sunPsCb[0], sunPs, "ambientParams", ambientParams, 4u)) {
-          // Kenshi's own composite forms the sun term as
-          //   sunColour.rgb * sunColour.w * ambientParams.w * ambientMult.w * 2
-          // where ambientMult is a per-pixel lookup we cannot use, so the
-          // scalar part is reproduced and the map term is left to the RT
-          // ambient. sunColour goes to exactly [0,0,0,0] at night, which is a
-          // free and correct day/night fade with no extra logic.
+          // The shader applies biome alpha at the light receiver. Keep the
+          // game-driven sun intensity here, including its day/night fade.
           s_kenshiSunColour[0] = sunColour[0];
           s_kenshiSunColour[1] = sunColour[1];
           s_kenshiSunColour[2] = sunColour[2];
-          // Fold in Kenshi's per-region ambient map. main_fs forms its sun as
-          //   sunColour.rgb * sunColour.w * ambientParams.w * ambientMult.w * 2
-          // and its ambient as
-          //   envLight *= ambientMult.rgb * envColour.w
-          // where ambientMult is one texel of `ambientMap` (PS s3 in all three shadow permutations). The map
-          // varies a lot between regions (sun scale 0.19..0.66, and a warm/cold colour shift), which is what
-          // makes biomes look different.
+          // Bind the game's biome map for shading at each receiver.
           if (KenshiOptions::kenshiAmbientMapDrive()) {
             const auto& sunPsSrv = m_context->m_state.ps.shaderResources.views;
             D3D11ShaderResourceView* ambientSrv = sunPsSrv.size() > 3u
@@ -12349,152 +12907,41 @@ namespace dxvk {
               ? ambientSrv->GetImageView() : nullptr;
 
             if (ambientView != nullptr && ambientView->image() != nullptr) {
-              const Rc<DxvkImage> ambientImage = ambientView->image();
-
-              // One-shot readback per image identity. Everything the game binds
-              // here is a small static map, so this runs once per session.
-              if (s_kenshiAmbientMapRequested != ambientImage.ptr()) {
-                s_kenshiAmbientMapRequested = ambientImage.ptr();
-                s_kenshiAmbientMapValid.store(false);
-
-                const auto& info = ambientImage->info();
-                // Aim for ~256x256: the map spans the whole 294912-unit world, so a texel is ~1152 units (finer than
-                // a town) at 256 KB.
-                uint32_t mip = 0u;
-                uint32_t mw = info.extent.width;
-                uint32_t mh = info.extent.height;
-                while (mip + 1u < info.mipLevels && mw > 256u && mh > 256u) {
-                  ++mip; mw = std::max(1u, mw >> 1); mh = std::max(1u, mh >> 1);
-                }
-                const bool isBgra = info.format == VK_FORMAT_B8G8R8A8_UNORM
-                                 || info.format == VK_FORMAT_B8G8R8A8_SRGB;
-                const bool isRgba = info.format == VK_FORMAT_R8G8B8A8_UNORM
-                                 || info.format == VK_FORMAT_R8G8B8A8_SRGB;
-
-                if ((isBgra || isRgba) && mw > 0u && mh > 0u) {
-                  m_context->EmitCs([cImage = ambientImage, cMip = mip,
-                                     cW = mw, cH = mh, cBgra = isBgra](DxvkContext* ctx) {
-                    DxvkBufferCreateInfo bufDesc = {};
-                    bufDesc.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-                    bufDesc.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                    bufDesc.access = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    bufDesc.size   = VkDeviceSize(cW) * VkDeviceSize(cH) * 4u;
-
-                    Rc<DxvkBuffer> readback = ctx->getDevice()->createBuffer(
-                      bufDesc,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      DxvkMemoryStats::Category::RTXBuffer,
-                      "kenshi ambient map readback");
-                    if (readback == nullptr)
-                      return;
-
-                    const VkImageSubresourceLayers sub =
-                      { VK_IMAGE_ASPECT_COLOR_BIT, cMip, 0u, 1u };
-                    // rowAlignment 4 leaves an RGBA8 row tightly packed.
-                    ctx->copyImageToBuffer(readback, 0, 4, 0, cImage, sub,
-                                           VkOffset3D { 0, 0, 0 },
-                                           VkExtent3D { cW, cH, 1u });
-
-                    // Submit, then block until the copy has landed. This is a
-                    // deliberate one-off stall: it happens once per session, and
-                    // the alternative is a cross-frame state machine for data
-                    // that never changes.
-                    ctx->flushCommandList();
-                    ctx->getDevice()->waitForResource(readback, DxvkAccess::Write);
-
-                    const uint8_t* src = reinterpret_cast<const uint8_t*>(
-                      readback->getSliceHandle().mapPtr);
-                    if (src == nullptr)
-                      return;
-
-                    s_kenshiAmbientMapTexels.assign(src, src + size_t(cW) * cH * 4u);
-                    if (cBgra) {
-                      for (size_t i = 0; i < s_kenshiAmbientMapTexels.size(); i += 4u)
-                        std::swap(s_kenshiAmbientMapTexels[i], s_kenshiAmbientMapTexels[i + 2u]);
-                    }
-                    s_kenshiAmbientMapW = cW;
-                    s_kenshiAmbientMapH = cH;
-                    s_kenshiAmbientMapValid.store(true);
-
-                    KENSHI_DIAGNOSTIC_INFO(str::format(
-                      "[D3D11Rtx][kenshi-ambient] map read back: ", cW, "x", cH,
-                      " mip=", cMip, " bgra=", cBgra ? 1 : 0));
-                  });
-                }
-              }
-
-              // Sample it with main_fs's own formula, evaluated at the camera rather than per pixel (a single
-              // global ambient term):
-              //   mapCoord = (worldPos.xz + worldOffset.xz) * worldSize.xy + worldSize.zw
-              // worldSize.xy is tiny (1/294912, the biome extent) but not zero, so the position term carries all
-              // the variation; worldSize.zw is the map-centre constant (~0.5, 0.5).
               float worldOffset[3] = {};
               float inverseView[16] = {};
               const bool haveMapCoord =
                    readNamedConstant(sunPsCb[0], sunPs, "worldOffset", worldOffset, 3u)
                 && readNamedConstant(sunPsCb[0], sunPs, "inverseView", inverseView, 16u);
 
-              if (haveMapCoord && s_kenshiAmbientMapValid.load()
-               && s_kenshiAmbientMapW > 0u && s_kenshiAmbientMapH > 0u) {
-                // `inverseView` is bound to OGRE's view_matrix despite the name,
-                // stored column-major, so camera = -R^T t reduces to this. Same
-                // decode as the light volumes' viewMatrix; verified against the
-                // capture, where it reproduces [1159.54, 2038.40, 4.46] exactly.
-                float camera[3];
-                for (uint32_t i = 0; i < 3u; ++i) {
-                  camera[i] = -(inverseView[4u * i + 0u] * inverseView[12]
-                              + inverseView[4u * i + 1u] * inverseView[13]
-                              + inverseView[4u * i + 2u] * inverseView[14]);
-                }
-
-                const float u = (camera[0] + worldOffset[0]) * worldSize[0] + worldSize[2];
-                const float v = (camera[2] + worldOffset[2]) * worldSize[1] + worldSize[3];
-
-                // Bilinear, texel-centred sampling of the cached map. Interpolate ambient RGB and sun alpha so
-                // crossing a map-cell boundary does not change the whole scene in one step. Clamp to edge, matching
-                // the game's texture address mode.
-                if (std::isfinite(u) && std::isfinite(v)
-                 && s_kenshiAmbientMapTexels.size()
-                    >= size_t(s_kenshiAmbientMapW) * s_kenshiAmbientMapH * 4u) {
-                  const float x = std::clamp(u * float(s_kenshiAmbientMapW) - 0.5f,
-                    0.0f, float(s_kenshiAmbientMapW - 1u));
-                  const float y = std::clamp(v * float(s_kenshiAmbientMapH) - 0.5f,
-                    0.0f, float(s_kenshiAmbientMapH - 1u));
-                  const uint32_t x0 = uint32_t(x), y0 = uint32_t(y);
-                  const uint32_t x1 = std::min(x0 + 1u, s_kenshiAmbientMapW - 1u);
-                  const uint32_t y1 = std::min(y0 + 1u, s_kenshiAmbientMapH - 1u);
-                  const float fx = x - float(x0), fy = y - float(y0);
-                  const size_t o00 = (size_t(y0) * s_kenshiAmbientMapW + x0) * 4u;
-                  const size_t o10 = (size_t(y0) * s_kenshiAmbientMapW + x1) * 4u;
-                  const size_t o01 = (size_t(y1) * s_kenshiAmbientMapW + x0) * 4u;
-                  const size_t o11 = (size_t(y1) * s_kenshiAmbientMapW + x1) * 4u;
-                  constexpr float kInv255 = 1.0f / 255.0f;
-                  float biome[4];
-                  for (uint32_t c = 0u; c < 4u; ++c) {
-                    const float a = float(s_kenshiAmbientMapTexels[o00 + c]);
-                    const float b = float(s_kenshiAmbientMapTexels[o10 + c]);
-                    const float d = float(s_kenshiAmbientMapTexels[o01 + c]);
-                    const float e = float(s_kenshiAmbientMapTexels[o11 + c]);
-                    const float top = a + (b - a) * fx;
-                    const float bottom = d + (e - d) * fx;
-                    biome[c] = (top + (bottom - top) * fy) * kInv255;
-                  }
-                  s_kenshiAmbientTint[0] = biome[0];
-                  s_kenshiAmbientTint[1] = biome[1];
-                  s_kenshiAmbientTint[2] = biome[2];
-                  s_kenshiAmbientSunScale = biome[3];
-
-                }
+              if (haveMapCoord) {
+                // V826: native main_fs uses a camera-relative displacement.
+                // worldSize.zw already contains the camera's translation.
+                const Vector4 transform(worldSize[0], worldSize[1],
+                  (inverseView[3] + worldOffset[0]) * worldSize[0] + worldSize[2],
+                  (inverseView[11] + worldOffset[2]) * worldSize[1] + worldSize[3]);
+                if (std::isfinite(transform.x) && std::isfinite(transform.y)
+                 && std::isfinite(transform.z) && std::isfinite(transform.w))
+                  SceneManager::registerKenshiBiomeMap(TextureRef(ambientView), transform);
               }
             }
-          } else {
-            s_kenshiAmbientTint[0] = s_kenshiAmbientTint[1] = s_kenshiAmbientTint[2] = 1.0f;
-            s_kenshiAmbientSunScale = 1.0f;
           }
 
-          s_kenshiSunIntensity =
-            sunColour[3] * ambientParams[3] * 2.0f * s_kenshiAmbientSunScale;
+          s_kenshiSunIntensity = sunColour[3] * ambientParams[3] * 2.0f;
           s_kenshiSunColourValid = true;
+        }
+      }
+
+      // V847: Kenshi's cloud cover, from the SkyX cloud layer (SkyX_Clouds.hlsl).
+      // The exe writes uDensityOffset = clouds * 1.4 - 0.8 (FUN_14066f190), where
+      // `clouds` is the weather's faded "clouds density": clear 0.1 -> -0.66,
+      // Deadlands' heavy rain 1.0 -> +0.60. Overcast is the density above half
+      // cover. Latched: frames without the cloud draw keep the last value.
+      if (sunPs != nullptr && !sunPsCb.empty()) {
+        float densityOffset = 0.0f;
+        if (readNamedConstant(sunPsCb[0], sunPs, "uDensityOffset", &densityOffset, 1u)) {
+          const float clouds = (densityOffset + 0.8f) / 1.4f;
+          kenshi_weather::overcast.store(std::clamp((clouds - 0.5f) / 0.5f, 0.0f, 1.0f),
+            std::memory_order_relaxed);
         }
       }
 
@@ -12530,16 +12977,27 @@ namespace dxvk {
     // Fog-volume detection runs at the top of SubmitDraw: read the carrier draw before any rejection path
     // can drop it.
     bool kenshiFogVolumeDraw = false;
-    // Identify Kenshi's local fog volumes and keep their hulls off the RT scene. Classified by the
-    // constants the pixel shader declares (fog.hlsl):
-    //   density + colour + farClip   -> a deferred fog volume pass (the distance-fog pass declares
-    //                                   fogColour/fogDensity instead)
+    // DX11_V504_KENSHI_FOG_VOLUMES step 1: identify the local fog volumes and
+    // keep their hulls off the RT scene.
+    //
+    // Classified by the constants the PIXEL shader declares, which separates
+    // the three authored types exactly (fog.hlsl):
+    //
+    //   density + colour + farClip   -> a deferred fog VOLUME pass at all.
+    //                                   The distance-fog pass declares
+    //                                   fogColour/fogDensity instead, so it
+    //                                   cannot be confused with these.
     //   ... + planes[7]              -> Block   (fog_planes_fs)
     //   ... + edgeBlur, no planes    -> Cylinder(fog_beam_fs)
-    //   ... + neither                -> Sphere  (fog_sphere_fs, the only one with no edgeBlur)
-    // The hulls are invisible helper meshes in the original renderer - the fog is computed analytically
-    // from the constants - so admitting them to RT gives solid shells.
-    if (KenshiOptions::kenshiFogVolumes()) {
+    //   ... + neither                -> Sphere  (fog_sphere_fs, the only one
+    //                                   of the three with no edgeBlur)
+    //
+    // The hulls themselves are invisible helper meshes in the original
+    // renderer - all the fog is computed analytically from the constants - so
+    // admitting them to RT gives solid shells. This is the "fog cloud rendered
+    // as a solid sphere" and the large translucent grey blobs recorded earlier
+    // in this file.
+    if (KenshiOptions::kenshiFogVolumes() && fogVolumeDetector) {
       const D3D11CommonShader* fogVolPs = m_context->m_state.ps.shader != nullptr
         ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
       const auto& fogVolPsCb = m_context->m_state.ps.constantBuffers;
@@ -12586,12 +13044,30 @@ namespace dxvk {
           bool haveWorld = false;
           if (fogVolVs != nullptr && !fogVolVsCb.empty()) {
             haveWorld = readNamedConstant(fogVolVsCb[0], fogVolVs, "worldMatrix", volWorld, 16u);
+            if (!haveWorld && volType == 3u
+             && s_kenshiOgreSameFrameCamera.owner == this
+             && s_kenshiOgreSameFrameCamera.appFrame == GetReflexFrameId()) {
+              float worldView[16] = {};
+              if (readNamedConstant(fogVolVsCb[0], fogVolVs, "worldViewMatrix", worldView, 16u)) {
+                Matrix4Base<double> view, objectToView;
+                for (uint32_t c = 0; c < 4u; ++c)
+                  for (uint32_t r = 0; r < 4u; ++r) {
+                    view[c][r] = s_kenshiOgreSameFrameCamera.worldToView[c][r];
+                    objectToView[c][r] = worldView[4u * c + r];
+                  }
+                const auto world = inverse(view) * objectToView;
+                haveWorld = true;
+                for (uint32_t c = 0; c < 4u; ++c)
+                  for (uint32_t r = 0; r < 4u; ++r) {
+                    volWorld[4u * c + r] = float(world[c][r]);
+                    haveWorld &= std::isfinite(volWorld[4u * c + r]);
+                  }
+              }
+            }
           }
 
 
-          // Publish the volume for the composite pass. Cylinders are not published: fog_beam_vs has no
-          // worldMatrix, so recovering world space would mean inverting the view, and only two or three exist
-          // in the world.
+          // Publish all three shapes. V815 recovers cylinders from worldViewMatrix and the same-frame view.
           // Reject implausible values first: the distance-fog pass is compiled from the same fog.hlsl and its
           // $Globals still carries unused `colour`, `density`, `planes` and `edgeBlur`, so it satisfies the
           // classifier with garbage values. Validated by value rather than by shader name; real volumes measure
@@ -12614,7 +13090,7 @@ namespace dxvk {
             }
           }
 
-          if (volumeValuesPlausible && volType != 3u && (volType == 1u || haveWorld)) {
+          if (volumeValuesPlausible && (volType == 1u || haveWorld)) {
             kenshi_fog::Volume published;
             published.type = volType;
             published.colour[0] = volColour[0];
@@ -12636,6 +13112,8 @@ namespace dxvk {
               published.worldOffset[0] = volWorldOffset[0];
               published.worldOffset[1] = volWorldOffset[1];
               published.worldOffset[2] = volWorldOffset[2];
+            } else if (volType == 3u) {
+              volumeValuesPlausible = kenshi_fog::setCylinderGeometry(published, volWorld);
             } else {
               // Column-major: translation is column 3, basis vectors are the
               // columns. The hull mesh is a unit sphere of radius 0.48 in
@@ -12649,7 +13127,8 @@ namespace dxvk {
               published.planes[0][3] = 0.48f * scale;
             }
 
-            kenshi_fog::Store::get().add(published, fogVolFrame);
+            if (volumeValuesPlausible)
+              kenshi_fog::Store::get().add(published, GetReflexFrameId());
           }
 
           // The exclusion itself is still taken later, on the proven
@@ -12660,16 +13139,24 @@ namespace dxvk {
       }
     }
 
-    // Read the game's own distance-fog constants. `atmosphere_fog_fs` (data/materials/post/fog.hlsl) is a
-    // fullscreen deferred pass whose $Globals carries:
+    // DX11_V496_KENSHI_DISTANT_FOG: read the game's own fog constants.
+    //
+    // `atmosphere_fog_fs` (Kenshi Base/data/materials/post/fog.hlsl) is a
+    // fullscreen deferred pass whose $Globals carries every value needed:
     //   fogColour   float4  rgb + alpha
     //   fogDensity  float
     //   pFogParams  float4  (_, atmoStart, atmoEnd, _)
     //   sunColour   float4  .w is the light scale fogValue() multiplies rgb by
-    // Matched by name (covers every permutation) and harvested at the top of SubmitDraw, since the
-    // fullscreen quad would be dropped by the screen-space rejection further down. Latched: menus,
-    // interiors and loading frames do not issue this draw.
-    if (KenshiOptions::kenshiFogDrive()) {
+    //
+    // Matched by NAME, so every permutation of the pass is covered by one rule,
+    // and harvested here at the TOP of SubmitDraw - the fog compositor quad is a
+    // fullscreen pass and would be dropped by the screen-space rejection further
+    // down, exactly like the sun composite above.
+    //
+    // LATCHED, not reset per frame: menus, interiors and load frames do not
+    // issue this draw, and holding the last fog is right where snapping to no
+    // fog is not.
+    if (KenshiOptions::kenshiFogDrive() && fogDetector) {
       const D3D11CommonShader* fogPs = m_context->m_state.ps.shader != nullptr
         ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
       const auto& fogPsCb = m_context->m_state.ps.constantBuffers;
@@ -12768,10 +13255,21 @@ namespace dxvk {
       }
     }
 
-    // Turn Kenshi's deferred light-volume draws into Remix lights (campfires, lamps, ceiling spots). The
-    // generic light-volume path below cannot: light_vs exposes only a combined worldViewProjMatrix, so no
-    // world matrix is recoverable. Everything needed is a named constant on the draw
-    // (data/materials/deferred/deferred.hlsl, `light_fs`):
+    // DX11_V479_KENSHI_LOCAL_LIGHTS: turn Kenshi's deferred light-volume draws
+    // into real Remix lights - campfires, lamps and ceiling spots.
+    //
+    // The generic DX11_V319 light-volume path below cannot serve this game. It
+    // takes the light's position from objectToWorld and its range from that
+    // matrix's scale, but Kenshi's light_vs exposes ONE combined
+    // `worldViewProjMatrix` and nothing else, so no world matrix is recoverable
+    // and its `!isIdentityExact(lightToWorld)` guard rejects every light.
+    // Measured: zero [light-volume] lines in any run. Even if it fired, colour,
+    // intensity and cone are static options there, so every light would be
+    // white and every spot a point.
+    //
+    // Everything needed is a NAMED constant on the draw instead
+    // (Kenshi Base/data/materials/deferred/deferred.hlsl, `light_fs`):
+    //
     //   diffuseColour  rgb
     //   falloff        (constant, linear, quadratic, RADIUS = .w)
     //   position       camera-relative world space
@@ -12779,13 +13277,24 @@ namespace dxvk {
     //   direction      spot only, light -> surface along the cone axis
     //   spot           (cos inner, cos outer, exponent)
     //   viewMatrix     the world->view matrix, in this same buffer
-    // light_fs is one shader with a SPOTLIGHT define; the point (PS 5fe7908b) and spot (0375f65b)
-    // permutations put viewMatrix at different offsets, so read by name through reflection.
-    // Camera: `position` is camera-relative, and the camera is recoverable from this buffer. viewMatrix
-    // is column-major (register k is column k: R[r][c] = m[4c+r], t[c] = m[12+c]), and
-    // camera = inverse(viewMatrix)[3].xyz. Use the full inverse, not -transpose(R)*t: Kenshi's view basis
-    // is not perfectly orthonormal and the shortcut drifts by ~1 game unit.
-    if (KenshiOptions::kenshiLightDrive()
+    //
+    // One rule covers every light in the game because Kenshi has no per-type
+    // code either: `light_fs` is a single shader with a SPOTLIGHT define. The
+    // point permutation (PS 5fe7908b, 272 B) and the spot one (0375f65b, 288 B)
+    // put viewMatrix at different offsets (144 vs 160), which is exactly why
+    // this reads by NAME through shader reflection and never by offset.
+    //
+    // CAMERA. `position` is camera-relative, so the absolute position needs the
+    // camera - and it is recoverable from this very buffer, which makes the
+    // whole thing self-contained and independent of camera recovery elsewhere.
+    // The 16 floats are the world->view matrix in COLUMN-MAJOR storage, so
+    // register k is COLUMN k: R[r][c] = m[4c+r] and t[c] = m[12+c]. With
+    // camera = inverse(viewMatrix)[3].xyz. V479 incorrectly used -transpose(R)*t:
+    // Kenshi's view basis is not perfectly orthonormal, so that shortcut drifts.
+    // V794: the nine shared sunset/night lights differ by 1.101955 game units
+    // with the shortcut and 0.000043 with full inversion of the raw captured
+    // matrices. Recover from this draw, then add its camera-relative position.
+    if (KenshiOptions::kenshiLightDrive() && lightDetector
      && s_kenshiLightsThisFrame < KenshiOptions::kenshiLightMaxPerFrame()) {
       const D3D11CommonShader* litPs = m_context->m_state.ps.shader != nullptr
         ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
@@ -12877,6 +13386,7 @@ namespace dxvk {
               // Carry the game's own volume radius through, so LightManager can ask "would Kenshi still draw this
               // light?" with the radius Kenshi culls on.
               light.KenshiCullRadius = radius;
+              light.KenshiPower = power;
 
               ++s_kenshiLightsThisFrame;
               m_context->EmitCs([cLight = light](DxvkContext* ctx) {
@@ -12974,13 +13484,10 @@ namespace dxvk {
           : kEmptyHash;
       }
     };
-    struct ScopeGuard {
-      const std::function<void()>& fn;
-      ~ScopeGuard() { fn(); }
-    } drawCpuGuard { drawCpuScopeExit };
-    // Report which reject counter this draw moved, whichever return it takes.
-    const std::function<void()> exitTraceFn = exitTraceScope;
-    ScopeGuard exitTraceGuard { exitTraceFn };
+    KenshiScopeExit drawCpuGuard(drawCpuScopeExit);
+    // DX11_V359_EXIT_POINT: same mechanism, reporting which reject counter this
+    // draw moved on whichever return it takes.
+    KenshiScopeExit exitTraceGuard(exitTraceScope);
 
     // Kenshi's clean outdoor capture ends its world composition with this
     // signature: a non-indexed full-screen triangle to the full-resolution
@@ -13622,6 +14129,26 @@ namespace dxvk {
       }
       ++m_submitRejectStats.noInputLayout;
       return;
+    }
+
+    // V858: an auxiliary-target draw (shadow map, reflection, cubemap) is dropped by DX11_V285's offscreen gate after
+    // transform extraction, and nothing it does on the way there reaches the RT scene or changes native raster. The
+    // gate's extent test reads only the colour target, so it runs here, before streams, bounds, skinning, hashing and
+    // transforms. Emulator draws keep the late gate, which can clear the flag for them.
+    if (KenshiOptions::kenshiCpuEarlyOffscreenReject() && !authenticatedEmulatorDraw && !pcsx2PostTransformDraw
+     && !(RtxOptions::Emulator::enableIntegration() && isKnownEmulatorHostProcess())) {
+      if (auto* earlyRtv = m_context->m_state.om.renderTargetViews[0].ptr()) {
+        const Rc<DxvkImageView> earlyView = earlyRtv->GetImageView();
+        if (earlyView != nullptr) {
+          const VkExtent3D earlyExtent = earlyView->image()->info().extent;
+          if (kenshiOffscreenTargetExtent(float(earlyExtent.width), float(earlyExtent.height),
+                m_lastOutputExtent, m_lastRemixViewportExtent)) {
+            ++s_offscreenTargetDraws;
+            ++s_kenshiEarlyOffscreenRejects;
+            return;
+          }
+        }
+      }
     }
 
     cityAdmission.finish();
@@ -15012,6 +15539,33 @@ namespace dxvk {
     terrain_profile::Scope citySkin(terrain_profile::Stage::BridgeSkin);
     SkinningData kenshiOgreSkinningData;
     bool kenshiOgreSkinnedDraw = false;
+    bool kenshiFarmSkinnedDraw = false;
+    if (isKenshiFarmShader(skinLayoutVs)) {
+      // Farms use a scalar plant index, not OGRE's packed character indices.
+      // Fail closed on unsupported inputs rather than submit undeformed crops.
+      const bool farmReady = m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
+        && instanceTransform == nullptr && replayInstanceCount == 1u
+        && m_context->m_state.gs.shader == nullptr
+        && m_context->m_state.hs.shader == nullptr && m_context->m_state.ds.shader == nullptr
+        && d3dTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+        && indexRangeExact
+        && kenshi_farm::prepare(this, m_context->m_device->getCurrentFrameId(),
+          m_context->m_state, posSem, findSemantic("BLENDINDICES", 0u),
+          vertexStartIndex, drawVertexCount, geo, kenshiOgreSkinningData,
+          [this](VkDeviceSize bytes) {
+            return AcquireHostVisibleHelperBuffer(bytes, "Kenshi farm plant attributes");
+          });
+      if (!farmReady) {
+        static uint32_t farmDeclines = 0;
+        if (kenshi_telemetry::enabled() && farmDeclines++ < 8u)
+          KENSHI_DIAGNOSTIC_INFO("[Kenshi][farm] declined unsupported/unreadable plant streams");
+        return;
+      }
+      skinWeightBuffer = geo.blendWeightBuffer;
+      skinIndexBuffer = geo.blendIndicesBuffer;
+      skinBonesPerVertex = geo.numBonesPerVertex;
+      kenshiFarmSkinnedDraw = true;
+    }
     if (kenshiOgreSkinnedLayout && nrmBuffer.defined()) {
       const D3D11CommonShader* skinVs = skinLayoutVs;
       // The number of influences follows the accepted IA weight format above.
@@ -15056,7 +15610,12 @@ namespace dxvk {
               const size_t indexOffset = size_t(int64_t(indexBinding.offset)
                 + vertexStartIndex * int64_t(indexBinding.stride) + biSem->byteOffset);
               kenshiOgreSkinningData.paletteHash = kenshiOgreSkinningData.boneHash;
-              if (!skinWeightBuffer.isPendingGpuWrite() && !skinIndexBuffer.isPendingGpuWrite())
+              // V864: no isPendingGpuWrite() test (same cause as V863's farm gate).
+              // applyKenshiBoneUsage reads only the D3D11 shadows, but Remix's own
+              // skinning binds these streams as storage buffers, which DXVK tracks
+              // as writes. The test kept the full-palette hash and slot-0 anchor on
+              // the frames after every skin, so the bone hash and tracking anchor
+              // switched between modes (refits with no pose change, V734 run13116).
                 applyKenshiBoneUsage(weightBinding.buffer.ptr(), weightOffset, weightBinding.stride,
                   indexBinding.buffer.ptr(), indexOffset, indexBinding.stride, drawVertexCount,
                   kenshiOgreSkinningData);
@@ -15097,7 +15656,7 @@ namespace dxvk {
       }
     }
 
-    if (!kenshiOgreSkinnedDraw && nrmBuffer.defined() && bwSem && biSem) {
+    if (!kenshiOgreSkinnedDraw && !kenshiFarmSkinnedDraw && nrmBuffer.defined() && bwSem && biSem) {
       RasterBuffer nativeWeightBuffer = makeVertexBuffer(bwSem);
       RasterBuffer nativeIndexBuffer = makeVertexBuffer(biSem);
 
@@ -15291,7 +15850,8 @@ namespace dxvk {
       && prepared_terrain::enabled.load(std::memory_order_relaxed);
     if (!preparedHashDeferred) {
       geo.futureGeometryHashes = ComputeGeometryHashes(geo, drawVertexCount,
-                                                       hashStart, hashCount);
+                                                       hashStart, hashCount,
+                                                       bwSem != nullptr && biSem != nullptr);
       if (!geo.futureGeometryHashes.valid()) {
         ++m_submitRejectStats.geometryHashScheduleFailed;
         return;
@@ -15301,7 +15861,7 @@ namespace dxvk {
     Future<SkinningData> futureSkinningData;
     // Reflection already named this palette and its stride; the heuristic search must not overwrite it
     // with a 64-byte-strided misreading.
-    if (!kenshiOgreSkinnedDraw
+    if (!kenshiOgreSkinnedDraw && !kenshiFarmSkinnedDraw
      && geo.blendWeightBuffer.defined() && geo.blendIndicesBuffer.defined() && geo.numBonesPerVertex >= 2) {
       static constexpr size_t kMaxSkinningScanBytes = 8192;
       auto cbRange = [](const D3D11ConstantBufferBinding& cb) -> std::pair<size_t, size_t> {
@@ -15537,7 +16097,7 @@ namespace dxvk {
     // Supplied directly rather than through the future: finalizeSkinningData (future path only) rebuilds
     // objectToWorld from the last camera, which the b0 identity-world layout already makes unnecessary
     // here, and would make the transform depend on a camera this draw does not need.
-    if (kenshiOgreSkinnedDraw)
+    if (kenshiOgreSkinnedDraw || kenshiFarmSkinnedDraw)
       dcs.skinningData = std::move(kenshiOgreSkinningData);
 
     // Read right after the call that wrote it, before anything else can resolve another draw's
@@ -16100,15 +16660,29 @@ namespace dxvk {
       preparedCache.lastProjection = dcs.transformData.viewToProjection;
       preparedCache.cameraFrame = preparedFrame;
     }
-    prepared_terrain::Key preparedInput;
+    // V859: with Fast Cache Keys the two key buffers are per-thread and keep their capacity across draws, so a
+    // lookup allocates nothing. SubmitDraw never re-enters, and every draw clears them before use.
+    static thread_local prepared_terrain::Key s_preparedInputScratch;
+    static thread_local prepared_terrain::Key s_preparedMaterialScratch;
+    const bool kenshiFastKeys = KenshiOptions::kenshiCpuFastKeys();
+    prepared_terrain::Key preparedInputLocal;
+    prepared_terrain::Key preparedMaterialLocal;
+    prepared_terrain::Key& preparedInput = kenshiFastKeys ? s_preparedInputScratch : preparedInputLocal;
+    prepared_terrain::Key& preparedMaterialInput = kenshiFastKeys ? s_preparedMaterialScratch : preparedMaterialLocal;
+    preparedInput.bytes.clear();
+    preparedMaterialInput.bytes.clear();
     uint64_t preparedKey = 0;
     auto preparedGate = [telemetryTerrain](bool allowed, prepared_terrain_detail::Reason reason) {
       if (!allowed && telemetryTerrain) prepared_terrain_detail::reject(reason);
       return allowed;
     };
     namespace ptr = prepared_terrain_detail;
-    bool preparedEligible = preparedGate(prepared_terrain::enabled.load(std::memory_order_relaxed), ptr::Disabled)
-      && preparedGate(telemetryCandidate, ptr::Candidate)
+    // V857: an ordinary rigid mesh may reuse its prepared draw as terrain does. The seeding gate at the end of this
+    // function still decides which meshes are cached.
+    const bool preparedMesh = !telemetryTerrain && instanceTransform == nullptr && restoreCandidate
+      && KenshiOptions::kenshiCpuPreparedMeshes() && ptr::meshesValid;
+    bool preparedEligible = preparedGate(preparedMesh || prepared_terrain::enabled.load(std::memory_order_relaxed), ptr::Disabled)
+      && preparedGate(telemetryCandidate || preparedMesh, ptr::Candidate)
       && preparedGate(!renderDocAttached, ptr::RenderDoc)
       && preparedGate(!authenticatedEmulatorDraw, ptr::Emulator)
       && preparedGate(!dcs.futureSkinningData.valid(), ptr::SkinFuture)
@@ -16123,11 +16697,11 @@ namespace dxvk {
       && preparedGate(!isIdentityExact(dcs.transformData.worldToView), ptr::IdentityView)
       && preparedGate(m_prevFrameRealSceneAccepted > 0u, ptr::NoPreviousScene);
     if (telemetryTerrain) ++preparedCache.considered;
+    if (preparedMesh) ++preparedCache.meshConsidered;
     if (telemetryTerrain && preparedCache.moving) ++preparedCache.movingDraws;
-    prepared_terrain::Key preparedMaterialInput;
     const bool preparedMaterialEligible = preparedEligible
       && terrain_dependencies::materialInput(preparedMaterialInput, m_context->m_state,
-        dcs.transformData.objectToWorld[3][1]);
+        dcs.transformData.objectToWorld[3][1], preparedMesh);
     const uint64_t preparedMaterialKey = preparedMaterialEligible
       ? XXH3_64bits(preparedMaterialInput.bytes.data(), preparedMaterialInput.bytes.size()) : 0;
     if (preparedEligible && !preparedMaterialEligible) {
@@ -16137,7 +16711,7 @@ namespace dxvk {
     preparedInput = preparedMaterialInput;
     if (preparedEligible)
       preparedEligible = prepared_terrain_detail::inputKey(preparedInput, m_context->m_state,
-        dcs, indexed, count, start, base);
+        dcs, indexed, count, start, base, preparedMesh);
     std::optional<DrawCallState> preparedReference;
     prepared_terrain_detail::VerificationGuard preparedVerification;
     auto refreshPreparedFrame = [&dcs](DrawCallState& target) {
@@ -16167,14 +16741,16 @@ namespace dxvk {
         terrain_profile::Scope terrainCpuPreparedReuse(terrain_profile::Stage::PreparedReuse);
         auto& entry = found->second;
         entry.lastUsed = preparedFrame;
-        if (prepared_terrain::claimVerification()) {
+        if (preparedMesh ? ptr::claimMeshVerification() : prepared_terrain::claimVerification()) {
           preparedReference = entry.draw;
           refreshPreparedFrame(*preparedReference);
           preparedVerification.pending = true;
+          preparedVerification.mesh = preparedMesh;
         } else {
           DrawCallState reused = entry.draw;
           refreshPreparedFrame(reused);
           ++preparedCache.hits;
+          if (preparedMesh) ++preparedCache.meshHits;
           if (preparedCache.moving) ++preparedCache.movingHits;
           terrain_dependencies::touchAttribute(entry.normalKey, preparedFrame);
           terrain_dependencies::touchAttribute(entry.uvKey, preparedFrame);
@@ -16201,7 +16777,10 @@ namespace dxvk {
           terrain_profile::count(terrain_profile::Accepted);
           const auto preparedParams = entry.params;
           material_probe_front::record(materialProbeEmit, m_context->m_state, reused, nullptr);
-          m_context->EmitCs([preparedParams, reused, nativeCameraAudit](DxvkContext* ctx) mutable {
+          // V857: moved into the command unless Lean Enqueue is off.
+          m_context->EmitCs([preparedParams,
+                             reused = KenshiOptions::kenshiCpuLeanEnqueue() ? std::move(reused) : DrawCallState(reused),
+                             nativeCameraAudit](DxvkContext* ctx) mutable {
             kenshi_camera_audit::SubmissionScope cameraAudit(ctx->getDevice().ptr(), nativeCameraAudit);
             terrain_profile::Scope scope(terrain_profile::Stage::Backend, 0);
             terrain_profile::count(terrain_profile::Draws);
@@ -16218,6 +16797,7 @@ namespace dxvk {
         }
       }
       ++preparedCache.misses;
+      if (preparedMesh) ++preparedCache.meshMisses;
     } else if (telemetryTerrain) {
       ++preparedCache.fallback;
     }
@@ -16226,7 +16806,8 @@ namespace dxvk {
     s_preparedTerrainAttributeDependenciesKnown = true;
     terrain_dependencies::lastUvKey = terrain_dependencies::lastNormalKey = 0;
     if (preparedHashDeferred) {
-      geo.futureGeometryHashes = ComputeGeometryHashes(geo, drawVertexCount, hashStart, hashCount);
+      geo.futureGeometryHashes = ComputeGeometryHashes(geo, drawVertexCount, hashStart, hashCount,
+        bwSem != nullptr && biSem != nullptr);
       if (!geo.futureGeometryHashes.valid()) {
         ++m_submitRejectStats.geometryHashScheduleFailed;
         return;
@@ -16248,6 +16829,10 @@ namespace dxvk {
       terrain_dependencies::globals(m_context->m_state, m_context->m_device->getCurrentFrameId());
     } else {
       terrain_profile::Scope materialReuseScope(terrain_profile::Stage::Material);
+      // Capture bypasses reuse; inspect its existing entry without replacing it.
+      if (material_probe_front::armed && kenshi_telemetry::enabled()
+       && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        material_reuse::probeConstructionCache(this, m_context->m_state, preparedFrame);
       if (!telemetryTerrain && !authenticatedEmulatorDraw && !renderDocAttached
        && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
        && s_onDemandDiagnosticsFramesRemaining == 0u && s_traceFramesRemaining == 0u
@@ -17494,7 +18079,7 @@ namespace dxvk {
       if (preparedCache.materials.size() >= 1024) preparedCache.materials.erase(preparedCache.materials.begin());
       ptr::Cache::Material material;
       material.input = std::move(preparedMaterialInput);
-      material.retainedState = m_context->m_state;
+      material.dependencies.retain(m_context->m_state, false);
       material.base = *preparedBaseMaterial;
       material.terrain = dcs.materialData;
       material.lastUsed = preparedFrame;
@@ -18028,7 +18613,9 @@ namespace dxvk {
         // draw. Queue RTX now, after all scene draws and before this Canvas;
         // the application's UI draw then lands on top of the final image.
         terrain_restore::demand(m_context, terrain_restore::Reason::Injection);
-        m_context->EmitCs([uiTarget, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
+        const auto fogFrame = kenshi_fog::Store::get().capture(GetReflexFrameId());
+        m_context->EmitCs([uiTarget, fogFrame, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
+          kenshi_fog::Store::get().publish(fogFrame);
           static_cast<RtxContext*>(ctx)->injectRTX(reflexFrameId, uiTarget);
         });
         m_midFrameRtxInjected = true;
@@ -18377,7 +18964,10 @@ namespace dxvk {
     const bool kenshiRainTextureExtent =
          (kenshiEffectExtent.width == 256u && kenshiEffectExtent.height == 1024u)
       || (kenshiEffectExtent.width == 128u && kenshiEffectExtent.height == 2048u)
-      || (kenshiEffectExtent.width ==  32u && kenshiEffectExtent.height ==  256u);
+      || (kenshiEffectExtent.width ==  32u && kenshiEffectExtent.height ==  256u)
+      // V848: rain1.dds (`kenshi_rain1`) - light rain, light acid rain and the
+      // swamp's rain. V633 missed it, so it took the generic particle path.
+      || (kenshiEffectExtent.width ==  16u && kenshiEffectExtent.height ==  256u);
     const bool kenshiRainDraw =
          KenshiOptions::kenshiParticleCategory()
       && kenshiTransparentEffectDraw
@@ -19412,8 +20002,8 @@ namespace dxvk {
     // Ordinary submission keeps one bind-pose mesh whose BLAS the skinning pass refits when the bone hash
     // changes. The draw is also exempt from the unsafe-uncaptured guard below, as for the other OGRE
     // families (one vertex buffer per submesh, a recovered non-fallback camera).
-    if (kenshiOgreSkinnedDraw
-     && indexed
+    if ((kenshiOgreSkinnedDraw || kenshiFarmSkinnedDraw)
+     && (indexed || kenshiFarmSkinnedDraw)
      && d3dTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
      && instanceTransform == nullptr
      && replayInstanceCount <= 1u
@@ -19912,10 +20502,21 @@ namespace dxvk {
       dcs.materialData.modulateVertexAlpha = false;
       dcs.materialData.blendConstant.w = 1.0f;
     }
-    // An under-construction building's cutout comes from the scaffold texture at `uv * scaffoldTiling`,
-    // not its albedo alpha (which is gloss on Kenshi buildings). Clearing isFullyOpaque also makes the
-    // instance an alpha-tested OMM candidate, and a micromap baked from that alpha would carve the
-    // building up, so opt out.
+    // DX11_V829_KENSHI_WETNESS_FAMILIES: the game's own wetness rule for this
+    // draw - see kenshiClassifyWetMode. Per draw, after material reuse, the
+    // same place the distant-town contract is armed.
+    dcs.materialData.kenshiWetMode = kenshiClassifyWetMode(particlePs);
+    if (dcs.materialData.kenshiWetMode == KenshiWetMode::Entity
+     || dcs.materialData.kenshiWetMode == KenshiWetMode::EntityCharacter)
+      dcs.materialData.kenshiEntityWetness =
+        kenshiReadEntityWetness(distantTownVs, m_context->m_state.vs.constantBuffers[0]);
+    // DX11_V760: an under-construction building's cutout comes from the SCAFFOLD
+    // texture at `uv * scaffoldTiling`, not from its albedo alpha - which on a
+    // Kenshi building is gloss (V533), not coverage. Clearing isFullyOpaque to
+    // open the resolver's transparency path also makes the instance an
+    // "alpha-tested geometry" OMM candidate (rtx_opacity_micromap_manager.cpp
+    // ~1367), and a micromap baked from that alpha at those UVs would carve the
+    // building up at random. The category is the supported way to say no.
     if (dcs.materialData.kenshiConstruction)
       dcs.setCategory(InstanceCategories::IgnoreOpacityMicromap, true);
 
@@ -20047,7 +20648,10 @@ namespace dxvk {
     const bool preparedFinalEligible = preparedEligible && geometrySkyDisabledAtSubmission
       && s_preparedTerrainAttributeDependenciesKnown
       && transitionTelemetrySceneCandidate
-      && dcs.materialData.kenshiTerrainBlend && !dcs.materialData.kenshiRain
+      && (preparedMesh
+           ? !dcs.materialData.kenshiTerrainBlend && !dcs.materialData.kenshiConstruction
+           : dcs.materialData.kenshiTerrainBlend)
+      && !dcs.materialData.kenshiRain
       && !dcs.materialData.kenshiCharacterHead && !dcs.materialData.kenshiDualTextureSet
       && !dcs.materialData.kenshiColorMask && !dcs.materialData.kenshiCharacterVest
       && (dcs.getCategoryFlags().raw() & ~batchAllowedCategories) == 0u
@@ -20068,7 +20672,11 @@ namespace dxvk {
           preparedVerification.pending = false;
           ++preparedCache.verified;
           valid = prepared_terrain_detail::sameOutput(*preparedReference, dcs);
-          if (!valid) {
+          if (preparedMesh) ++preparedCache.meshVerified;
+          if (!valid && preparedMesh) {
+            ++preparedCache.meshMismatch;
+            ptr::disableMeshes("[PreparedMeshes V857] CPU output mismatch; mesh reuse disabled; original draw retained.");
+          } else if (!valid) {
             ++preparedCache.mismatch;
             prepared_terrain::enabled.store(false, std::memory_order_relaxed);
             prepared_terrain::verifyRemaining.store(0, std::memory_order_relaxed);
@@ -20080,22 +20688,28 @@ namespace dxvk {
           const uint64_t nr = prepared_terrain::revision(dcs.geometryData.normalBuffer.buffer().ptr());
           const uint64_t ur = prepared_terrain::revision(dcs.geometryData.texcoordBuffer.buffer().ptr());
           if (nr != UINT64_MAX && ur != UINT64_MAX) {
-            if (preparedCache.entries.size() >= 1024u) preparedCache.entries.erase(preparedCache.entries.begin());
+            prepared_terrain_detail::makeRoom(preparedCache, preparedFrame);
             prepared_terrain_detail::Entry e;
             e.input = std::move(preparedInput);
-            e.retainedState = m_context->m_state;
+            e.dependencies.retain(m_context->m_state, true);
             e.draw = dcs;
             e.params = params;
             e.normalRevision = nr;
             e.uvRevision = ur;
-            e.normalKey = terrain_dependencies::lastNormalKey;
-            e.uvKey = terrain_dependencies::lastUvKey;
+            // Mesh streams come straight from the game's buffers, with no captured-attribute entries to touch.
+            e.normalKey = preparedMesh ? 0u : terrain_dependencies::lastNormalKey;
+            e.uvKey = preparedMesh ? 0u : terrain_dependencies::lastUvKey;
             e.lastUsed = preparedFrame;
             preparedCache.entries.insert_or_assign(preparedKey, std::move(e));
             ++preparedCache.seeds;
+            if (preparedMesh) ++preparedCache.meshSeeds;
           }
         }
       }
+    } else if (preparedReference && preparedMesh) {
+      // A mesh can legitimately leave the seeding gate (a capture ran this frame); its draw was prepared afresh.
+      preparedVerification.pending = false;
+      ++preparedCache.meshUnverified;
     } else if (preparedReference) {
       preparedVerification.pending = false;
       ++preparedCache.mismatch;
@@ -20119,7 +20733,16 @@ namespace dxvk {
     terrain_profile::count(terrain_profile::Accepted);
     terrain_profile::Scope terrainCpuEnqueue(terrain_profile::Stage::Enqueue);
     material_probe_front::record(materialProbeEmit, m_context->m_state, dcs, nullptr);
-    m_context->EmitCs([params, dcs, geometryCacheOnlySceneSubmit, geometrySkyDisabledAtSubmission, flickerTrace, flickerFrame, flickerEntry, telemetryTerrain, nativeCameraAudit](DxvkContext* ctx) mutable {
+    // The bounding-box future is consumed once and its result retained in dcs.
+    if (terrain_probe::request.load(std::memory_order_relaxed)
+        && terrain_audit::family(dcs.programmableVertexShaderBytecodeHash))
+      dcs.finalizeGeometryBoundingBox();
+    const auto terrainProbe = terrain_probe_front::capture(m_context->m_state, dcs, flickerFrame);
+    // V857: the draw state is moved into the command unless Lean Enqueue is off; nothing below reads it.
+    m_context->EmitCs([params,
+                       dcs = KenshiOptions::kenshiCpuLeanEnqueue() ? std::move(dcs) : DrawCallState(dcs),
+                       geometryCacheOnlySceneSubmit, geometrySkyDisabledAtSubmission, flickerTrace, flickerFrame, flickerEntry, telemetryTerrain, nativeCameraAudit, terrainProbe](DxvkContext* ctx) mutable {
+      terrain_probe::Scope terrainProbeScope(terrainProbe);
       kenshi_camera_audit::SubmissionScope cameraAudit(ctx->getDevice().ptr(), nativeCameraAudit);
       terrain_profile::Scope terrainCpuBackend(terrain_profile::Stage::Backend, telemetryTerrain ? 0 : 1);
       terrain_profile::count(terrain_profile::Draws);
@@ -20306,13 +20929,6 @@ namespace dxvk {
     }
   }
 
-  void D3D11Rtx::RequestScreenshot() {
-    material_probe_front::pending = true;
-    m_context->EmitCs([](DxvkContext*) {
-      RtxContext::triggerScreenshot(false);
-    });
-  }
-
   void D3D11Rtx::RequestKenshiDebugScreenshot() {
     if (!kenshi_telemetry::fileOutputEnabled()) return;
     m_kenshiDebugScreenshotRequested = true;
@@ -20378,6 +20994,13 @@ namespace dxvk {
     return m_userSafeCaptureBaseline;
   }
   void D3D11Rtx::EndFrame(const Rc<DxvkImage>& backbuffer, VkExtent2D remixViewportExtent) {
+    // V857: a captured draw's command nearly fills a 4 KiB chunk by itself, so Lean Enqueue lets chunks hold 16 KiB.
+    DxvkCsChunk::setBlockLimit(KenshiOptions::kenshiCpuLeanEnqueue() ? 16384u : 4096u);
+    ONCE(KENSHI_DIAGNOSTIC_INFO(str::format("[CaptureCPU V857] drawStateBytes=", sizeof(DrawCallState),
+      " preparedMeshes=", KenshiOptions::kenshiCpuPreparedMeshes() ? 1 : 0,
+      " shaderClassification=", KenshiOptions::kenshiCpuShaderClassification() ? 1 : 0,
+      " frameCameraReuse=", KenshiOptions::kenshiCpuFrameCameraReuse() ? 1 : 0,
+      " leanEnqueue=", KenshiOptions::kenshiCpuLeanEnqueue() ? 1 : 0)));
     if (kenshi_telemetry::enabled() != KenshiOptions::kenshiTelemetry())
       kenshi_telemetry::publish(KenshiOptions::kenshiTelemetry());
     if (!kenshi_telemetry::enabled()) {
@@ -20411,7 +21034,9 @@ namespace dxvk {
         { ++pc.fullExpired; i = pc.entries.erase(i); }
       else ++i;
     }
+    native_vram_census::sample(m_context->m_state, pcFrame);
     if (++pc.windows >= 600u) {
+      ONCE(KENSHI_DIAGNOSTIC_INFO("[TerrainCache V853] exactDependencies=1 fullContextSnapshots=0"));
       const auto revisions = prepared_terrain::revisionStats();
       if (optionalDiagnostics) KENSHI_DIAGNOSTIC_INFO(str::format("[PreparedTerrain V704] frames=600 revisionLive=", revisions.live,
         " revisionPeak=", revisions.peak, " revisionRegistered=", revisions.registered,
@@ -20436,6 +21061,14 @@ namespace dxvk {
         " entries=", pc.entries.size(), " verified=", pc.verified, " mismatch=", pc.mismatch,
         " verifyRemaining=", prepared_terrain::verifyRemaining.load(),
         " scope=post-admission-complete-draw exactCameraInputs=0 clocks=0"));
+      if (optionalDiagnostics) KENSHI_DIAGNOSTIC_INFO(str::format("[PreparedMeshes V857] frames=600 enabled=",
+        KenshiOptions::kenshiCpuPreparedMeshes() && prepared_terrain_detail::meshesValid ? 1 : 0,
+        " considered=", pc.meshConsidered, " hits=", pc.meshHits, " misses=", pc.meshMisses,
+        " seeds=", pc.meshSeeds, " verified=", pc.meshVerified, " mismatch=", pc.meshMismatch,
+        " unverified=", pc.meshUnverified, " verifyRemaining=", prepared_terrain_detail::meshVerifyRemaining,
+        " entries=", pc.entries.size()));
+      pc.meshConsidered = pc.meshHits = pc.meshMisses = pc.meshSeeds = 0;
+      pc.meshVerified = pc.meshMismatch = pc.meshUnverified = 0;
       if (optionalDiagnostics) KENSHI_DIAGNOSTIC_INFO(str::format("[PreparedTerrain V702] frames=600 fullHits=", pc.hits,
         " materialOnlyHits=", pc.materialHits, " materialSeeds=", pc.materialSeeds,
         " materialEntries=", pc.materials.size(), " movingDraws=", pc.movingDraws,
@@ -20494,6 +21127,8 @@ namespace dxvk {
     ONCE(KENSHI_DIAGNOSTIC_INFO(str::format("[TerrainCPU V697] profiling=", terrain_profile::enabled(),
       " bypassInitial=0 normalDefault=disabled nativeProfiling=0")));
     updateKenshiInstanceCullingSettings();
+    // V840: the OGRE shadow check follows the same unclamped SkyX sun as Remix.
+    kenshi_culling::setShadowLight(s_kenshiSunDirValid, s_kenshiSunDir);
     const bool telemetryCameraValid = s_kenshiOgreSameFrameCamera.owner == this
       && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId();
     uint64_t telemetryCameraHash = 0;
@@ -20734,21 +21369,17 @@ namespace dxvk {
                            1.0f + (hue.y - 1.0f) * blend,
                            1.0f + (hue.z - 1.0f) * blend);
 
-        // Only the game-driven strength here (including biome alpha); the single user brightness control is
-        // kenshiSunRadiance at injection. The 0.5 normalization is kept; old saved brightness was migrated by
-        // folding kenshiSunIntensityScale into kenshiSunRadiance.
-        const float magnitude = 0.5f * s_kenshiSunIntensity;
+        // Biome alpha is applied at each receiver; retain the sun normalization.
+        // V847: under overcast the cloud deck attenuates the direct sun.
+        const float overcast = std::clamp(
+          kenshi_weather::overcast.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        const float overcastSun = 1.0f + overcast
+          * (std::clamp(KenshiOptions::kenshiOvercastSunStrength(), 0.0f, 1.0f) - 1.0f);
+        const float magnitude = 0.5f * s_kenshiSunIntensity * overcastSun;
 
         RtxOptions::sunRadianceTintObject().setDeferred(
           Vector3(tint.x * magnitude, tint.y * magnitude, tint.z * magnitude), derived);
       }
-
-      // Hand the per-region ambient tint to rtx_context.cpp, which puts it in RaytraceArgs for the sky-probe
-      // lighting sample. Same derived layer as the sun above.
-      KenshiOptions::kenshiAmbientTintObject().setDeferred(
-        Vector3(s_kenshiAmbientTint[0], s_kenshiAmbientTint[1], s_kenshiAmbientTint[2]),
-        derived);
-
     }
 
     // Consume the on-demand diagnostics window at the end of the frame it was armed for, and report what
@@ -20967,6 +21598,7 @@ namespace dxvk {
     SweepTexcoordCaptureCache(m_context->m_device->getCurrentFrameId());
     SweepPositionCaptureCache(m_context->m_device->getCurrentFrameId());
     RecycleHelperBuffers();
+    kenshi_farm::sweep(this, m_context->m_device->getCurrentFrameId());
 
     UpdateTrackedExtents(backbuffer, remixViewportExtent);
 
@@ -21312,7 +21944,13 @@ namespace dxvk {
         " capWhy=", captureDeclineReport.empty() ? "-" : captureDeclineReport.c_str(),
         " b0Recovered=", s_kenshiOgreB0Recoveries,
         " b0SecondCamera=", s_kenshiOgreCameraDisagreements,
-        // Duplicate-pass drops (see the dedupe site).
+        " b0FrameReuse=", s_kenshiOgreFrameCameraReuses,
+        " earlyNonTri=", s_kenshiEarlyNonTriangleRejects,
+        " earlyOffscreen=", s_kenshiEarlyOffscreenRejects,
+        " camProof=", s_kenshiCameraProofs,
+        " inlineHash=", s_kenshiInlineHashJobs,
+        // DX11_V374: this drop path existed since V351 and was never reported
+        // anywhere, so it silently ate 88% of terrain draws per frame.
         " dupPass=", duplicatePassDrawsThisFrame,
         " objSpaceName=", s_objectSpaceGateNameMatches,
         " objSpaceFull=", s_objectSpaceGateFullMatches,

@@ -22,6 +22,7 @@
 #pragma once
 
 #include "dxvk_adapter.h"
+#include "dxvk_memory_placement.h"
 
 namespace dxvk {
   
@@ -252,7 +253,12 @@ namespace dxvk {
     operator bool () const {
       return m_memory != VK_NULL_HANDLE;
     }
-    
+
+    // V852: a dedicated allocation owns its VkDeviceMemory outright.
+    bool isDedicated() const {
+      return m_memory != VK_NULL_HANDLE && m_chunk == nullptr;
+    }
+
   private:
     
     DxvkMemoryAllocator*  m_alloc  = nullptr;
@@ -281,6 +287,7 @@ namespace dxvk {
     GpuWritable       = 2,  ///< High-priority resource
     Transient         = 3,  ///< Resource is short-lived
     IgnoreConstraints = 4,  ///< Ignore most allocation flags
+    RtScene           = 5,  ///< V851: RT scene data, rebuilt as the game streams
   };
 
   using DxvkMemoryFlags = Flags<DxvkMemoryFlag>;
@@ -361,6 +368,14 @@ namespace dxvk {
     DxvkMemoryFlags       m_hints;
     
     std::vector<FreeSlice> m_freeList;
+
+    DxvkMemoryPlacement findAllocation(
+            VkMemoryPropertyFlags flags,
+            VkDeviceSize size, VkDeviceSize alignment,
+            DxvkMemoryFlags hints, bool compareLegacy = false) const;
+
+    DxvkMemory allocSlice(const DxvkMemoryPlacement& placement,
+            DxvkMemoryStats::Category category);
 
     bool checkHints(DxvkMemoryFlags hints) const;
     
@@ -455,6 +470,8 @@ namespace dxvk {
     void freeUnusedChunks();
     // Read-only occupancy census; the caller rate-limits it. No allocator policy change.
     void logMemoryOwnership(uint32_t frame, const char* reason);
+    // V852: chunk occupancy per hint class (RtScene, Small, ...); census only.
+    void logChunkClasses(uint32_t frame);
     // NV-DXVK end
 
   private:

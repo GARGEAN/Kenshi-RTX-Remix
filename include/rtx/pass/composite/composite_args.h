@@ -159,8 +159,8 @@ struct CompositeArgs {
   vec4 kenshiFogVolumeParams1[KENSHI_FOG_MAX_VOLUMES];
 
   uint kenshiFogVolumeCount;
-  uint kenshiFogVolumePad0;
-  uint kenshiFogVolumePad1;
+  uint kenshiPhysicalFogVolumes;
+  float kenshiFogVolumeAmbient;
   uint kenshiFogVolumePad2;
 };
 

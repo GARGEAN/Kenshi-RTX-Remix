@@ -22,6 +22,9 @@
 #ifndef SHARED_CONSTANTS_H
 #define SHARED_CONSTANTS_H
 
+// V826: only the game-driven injected sun receives spatial biome attenuation.
+#define LIGHT_FLAG_KENSHI_BIOME_SUN (1u << 3u)
+
 // contains constants shared between shader and host code
 
 static const uint8_t surfaceMaterialTypeOpaque = uint8_t(0u);

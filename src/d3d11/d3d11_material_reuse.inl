@@ -192,6 +192,25 @@ namespace material_reuse {
     bool enabled = true;
   };
   static thread_local Cache cache;
+  static void probeConstructionCache(const void* owner, const D3D11ContextState& state, uint32_t frame) {
+    auto& snapshot = material_probe_front::constructionCache;
+    snapshot.examined = true;
+    snapshot.enabled = cache.enabled;
+    snapshot.contextValid = cache.owner == owner && frame >= cache.frame
+      && cache.epoch == prepared_terrain::epoch.load(std::memory_order_relaxed);
+    if (!snapshot.enabled || !snapshot.contextValid) return;
+    Key key;
+    snapshot.keyValid = input(key, state);
+    if (!snapshot.keyValid) return;
+    const auto found = cache.entries.find(XXH3_64bits(key.bytes.data(), key.bytes.size()));
+    if (found == cache.entries.end() || !(found->second.key == key)
+     || frame - found->second.lastUsed > 600u) return;
+    const auto& material = found->second.material;
+    snapshot.hit = true;
+    snapshot.construction = material.kenshiConstruction;
+    snapshot.params = material.kenshiConstructionParams;
+    snapshot.gridKey = material.kenshiConstructionGridTexture.getUniqueKey();
+  }
   static bool sameOutput(const LegacyMaterialData& a, const LegacyMaterialData& b);
   static void publish(const D3D11ContextState& s, const Entry& e, uint32_t frame) {
     probeMaterialInterior(s);
@@ -220,7 +239,11 @@ namespace material_reuse {
       c.frame = frame;
     }
     ++c.considered;
-    Key key;
+    // V859: with Fast Cache Keys the key buffer is per-thread and keeps its capacity across draws.
+    static thread_local Key scratch;
+    Key local;
+    Key& key = KenshiOptions::kenshiCpuFastKeys() ? scratch : local;
+    key.bytes.clear();
     if (!c.enabled || !input(key, state)) { ++c.fallback; original(material); return; }
     const uint64_t hash = XXH3_64bits(key.bytes.data(), key.bytes.size());
     auto it = c.entries.find(hash);

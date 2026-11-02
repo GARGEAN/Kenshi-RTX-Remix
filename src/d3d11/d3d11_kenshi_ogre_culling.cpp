@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <new>
 #include <windows.h>
 
@@ -26,6 +28,7 @@ namespace dxvk {
     const void* s_hwCullMethod = nullptr;
     const void* s_staticFeatureEntityVtable = nullptr;
     const void* s_rigidFeatureVtable = nullptr;
+    const void* s_windFeatureVtable = nullptr;  // V840, found by RTTI next to the rigid one
     const void* const* s_moonControllers = nullptr;
     std::atomic<std::uint32_t> s_installState = 0;
 
@@ -33,7 +36,7 @@ namespace dxvk {
     thread_local bool t_inCull = false;
     thread_local std::vector<kenshi_culling::PackedAabb> t_boxes;
     struct ThreadStats {
-      std::uint64_t calls = 0, outer = 0, inner = 0, nearLanes = 0, farLanes = 0, fallback = 0;
+      std::uint64_t calls = 0, outer = 0, inner = 0, nearLanes = 0, farLanes = 0, shadowLanes = 0, fallback = 0;
     };
     thread_local ThreadStats t_stats;
 
@@ -85,7 +88,11 @@ namespace dxvk {
       const float featureRadius = kenshi_culling::runtimeFeatureRadius.load(std::memory_order_relaxed);
       const void* moons[2] = {};
       if (!inner) readMoonEntities(moons);
-      if (radius <= 0.0f && (inner || featureRadius <= 0.0f) && !moons[0] && !moons[1]) {
+      const kenshi_culling::Extension extension = kenshi_culling::loadExtension(s_windFeatureVtable);
+      const bool outerRanges = featureRadius > 0.0f || extension.vegetationRadius > 0.0f
+        || extension.universalRadius > 0.0f
+        || extension.characterRadius > 0.0f || extension.grassRadius > 0.0f;
+      if (radius <= 0.0f && (inner || !outerRanges) && !moons[0] && !moons[1]) {
         s_nativeCull(count, data, frustum, flags, output, camera);
         return;
       }
@@ -97,7 +104,7 @@ namespace dxvk {
         changed = kenshi_culling::prepare(count, *data,
           reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(camera) + 0x564),
           inner, s_hwCullMethod, copy, t_boxes, counts, radius, s_staticFeatureEntityVtable,
-          featureRadius, s_rigidFeatureVtable, moons[0], moons[1]);
+          featureRadius, s_rigidFeatureVtable, moons[0], moons[1], &extension);
       } catch (const std::bad_alloc&) {
         ++t_stats.fallback;
       }
@@ -128,11 +135,12 @@ namespace dxvk {
       if (!terrain_profile::diagnosticsEnabled()) return;
       t_stats.nearLanes += counts.nearLanes;
       t_stats.farLanes += counts.farLanes;
+      t_stats.shadowLanes += counts.shadowLanes;
       if (inner) ++t_stats.inner; else ++t_stats.outer;
       if ((++t_stats.calls & 0x7fffull) == 0) {
         KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiCulling V681] thread=", GetCurrentThreadId(),
           " outerCalls=", t_stats.outer, " innerCalls=", t_stats.inner,
-          " nearLanes=", t_stats.nearLanes, " farNativeLanes=", t_stats.farLanes,
+          " nearLanes=", t_stats.nearLanes, " shadowLanes=", t_stats.shadowLanes, " farNativeLanes=", t_stats.farLanes,
           " fallback=", t_stats.fallback));
       }
     }
@@ -159,6 +167,35 @@ namespace dxvk {
       // Keep the actual pass frustum. The native-culler wrapper relaxes only
       // nearby instance lanes, rather than neutralizing all planes for the batch.
       s_instanceImpl(static_cast<std::uint8_t*>(movable) - 0x58, frustum, camera, flags);
+    }
+
+    // V840: WindBatchedGeometry shares the rigid class's cull method (V746). Find
+    // its complete-object vtable near the verified rigid one by RTTI type name and
+    // require the same cull slot. Anything unexpected leaves wind batches native.
+    const void* findWindVtable(const std::uint8_t* game, std::size_t image, const void* const* rigid) {
+      constexpr char windName[] = ".?AVWindBatchedGeometry@Forests@@";
+      __try {
+        const auto* start = reinterpret_cast<const std::uint8_t*>(rigid);
+        for (std::ptrdiff_t delta = -0x8000; delta <= 0x8000; delta += 8) {
+          const auto* bytes = start + delta;
+          if (bytes < game + 8 || bytes + 0x50 > game + image) continue;
+          const auto* candidate = reinterpret_cast<const void* const*>(bytes);
+          // V841: compare as integers. A stray 0xFFFF... value made `colBytes + 24`
+          // wrap past the end check in V840, and the read faulted the whole search.
+          const auto colAddress = reinterpret_cast<std::uintptr_t>(candidate[-1]);
+          const auto low = reinterpret_cast<std::uintptr_t>(game);
+          if (colAddress < low || colAddress - low > image - 24) continue;
+          const auto* col = reinterpret_cast<const std::uint32_t*>(colAddress);
+          if (col[0] != 1 || col[1] != 0) continue;
+          if (std::size_t(col[3]) + 16 + sizeof(windName) > image) continue;
+          if (std::memcmp(game + col[3] + 16, windName, sizeof(windName)) != 0) continue;
+          if (candidate[9] != rigid[9]) continue;
+          return candidate;
+        }
+      } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+          ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+      }
+      return nullptr;
     }
 
     void* allocateRelayNear(void* target) {
@@ -303,7 +340,13 @@ namespace dxvk {
             && std::memcmp(game + rigidTypeRva + 16, rigidName, sizeof(rigidName)) == 0)
           s_rigidFeatureVtable = rigid;
       }
+      if (s_rigidFeatureVtable)
+        s_windFeatureVtable = findWindVtable(game, gameHeaders->OptionalHeader.SizeOfImage,
+          static_cast<const void* const*>(s_rigidFeatureVtable));
     }
+    KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiCulling V840] wind Forests=",
+      s_windFeatureVtable ? "enabled (Vegetation radius, V841)" : "unsupported; native culling retained",
+      "; universal/character/grass ranges and sun-shadow check on exact Entities, queues 20/24/50."));
     KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiCulling V746] static terrain feature Entities=",
       s_staticFeatureEntityVtable ? "enabled" : "unsupported; native culling retained",
       "; categories=0x80,0x20; rigid Forests=", s_rigidFeatureVtable ? "enabled" : "unsupported; native culling retained",

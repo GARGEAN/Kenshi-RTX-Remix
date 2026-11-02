@@ -37,6 +37,16 @@ namespace dxvk {
     // Sometimes a buffer can increase its size we need to allow that in tracking too.
     void updateSize(size_t size);
 
+    // V852: census inputs. The owner flag is set when the D3D11 resource that
+    // created this allocation is destroyed; anything still tracked after that
+    // is being kept alive by Remix or the bridge (or is briefly in flight).
+    void setDedicated(bool dedicated) { m_stats.dedicated = dedicated; }
+    void markOwnerReleased();
+
+    // V852: one-shot census of every tracked allocation, grouped by category,
+    // name, format, extent and owner state. Requires rtx.profiler.memory.enable.
+    static void logCensus(uint32_t frame);
+
   private:
 
     struct Stats {
@@ -54,6 +64,8 @@ namespace dxvk {
       VkFormat format = VK_FORMAT_UNDEFINED;
       bool isDeviceResident = false;
       bool wasDemoted = false;
+      bool dedicated = false;
+      bool ownerReleased = false;
 
       const char* getName() const;
 

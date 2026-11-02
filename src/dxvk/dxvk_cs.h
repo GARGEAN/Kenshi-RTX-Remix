@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -139,9 +140,19 @@ namespace dxvk {
    */
   class DxvkCsChunk : public RcObject {
     // NV-DXVK start: we tend to send a lot less data through CS than vanilla DXVK bigger numbers increase CS latency
-    constexpr static size_t MaxBlockSize = 4096;
+    // V857: storage for 16 KiB. A chunk is dispatched once it holds setBlockLimit's bytes, 4 KiB unless a frontend
+    // raises it. An empty chunk always takes a command up to the full storage.
+    constexpr static size_t MaxBlockSize = 16384;
     // NV-DXVK end
+    static inline std::atomic<size_t> s_blockLimit { 4096 };
+    size_t blockLimit() const {
+      return m_commandOffset == 0 ? MaxBlockSize : s_blockLimit.load(std::memory_order_relaxed);
+    }
   public:
+
+    static void setBlockLimit(size_t bytes) {
+      s_blockLimit.store(std::clamp<size_t>(bytes, 1024u, MaxBlockSize), std::memory_order_relaxed);
+    }
     
     DxvkCsChunk();
     ~DxvkCsChunk();
@@ -168,7 +179,7 @@ namespace dxvk {
     bool push(T& command) {
       using FuncType = DxvkCsTypedCmd<T>;
       
-      if (unlikely(m_commandOffset > MaxBlockSize - sizeof(FuncType)))
+      if (unlikely(m_commandOffset + sizeof(FuncType) > blockLimit()))
         return false;
       
       DxvkCsCmd* tail = m_tail;
@@ -196,7 +207,7 @@ namespace dxvk {
     M* pushCmd(T& command, Args&&... args) {
       using FuncType = DxvkCsDataCmd<T, M>;
       
-      if (unlikely(m_commandOffset > MaxBlockSize - sizeof(FuncType)))
+      if (unlikely(m_commandOffset + sizeof(FuncType) > blockLimit()))
         return nullptr;
       
       FuncType* func = new (m_data + m_commandOffset)

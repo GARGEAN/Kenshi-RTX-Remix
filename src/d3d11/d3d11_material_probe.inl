@@ -5,6 +5,14 @@ namespace material_probe_front {
   static uint64_t exportBytes = 0;
   static std::unordered_set<const DxvkImage*> exported;
   static thread_local const char* uvFailure = "not-attempted";
+  static uint32_t constructionRows = 0, constructionSuppressed = 0;
+  struct ConstructionCacheSnapshot {
+    bool examined = false, enabled = false, contextValid = false, keyValid = false, hit = false;
+    bool construction = false;
+    Vector4 params = Vector4(0.0f);
+    XXH64_hash_t gridKey = 0;
+  };
+  static thread_local ConstructionCacheSnapshot constructionCache;
 
   static void endFrame() {
     if (!kenshi_telemetry::enabled()) { armed = beginQueued = pending = false; exported.clear(); return; }
@@ -12,10 +20,11 @@ namespace material_probe_front {
       KENSHI_DIAGNOSTIC_INFO(str::format("[MaterialProbe] frontend-end ticket=", ticket,
         " records=", rows, " suppressed=", suppressed,
         " textureExports=", exported.size(), " exportUpperBytes=", exportBytes,
-        " began=", beginQueued));
+        " began=", beginQueued, " constructionRecords=", constructionRows,
+        " constructionSuppressed=", constructionSuppressed));
       armed = false;
     }
-    // Print Screen or Ctrl+Alt+O arrives before EndFrame. Capture the
+    // Ctrl+Alt+O arrives before EndFrame. Capture the
     // following draw frame, after the current frame has finished submitting.
     if (std::exchange(pending, false)) {
       ++ticket;
@@ -23,11 +32,12 @@ namespace material_probe_front {
       armed = true;
       beginQueued = false;
       rows = suppressed = 0;
+      constructionRows = constructionSuppressed = 0;
       exportBytes = 0;
       exported.clear();
       KENSHI_DIAGNOSTIC_INFO(str::format("[MaterialProbe] armed ticket=", ticket,
-        " trigger=screenshot-or-main-capture nextDrawFrame=1 normalDefault=off detailLimit=256 sourceExportLimit=4/128MiB",
-        " scope=far-colour/UV-fallback/terrain-feature; albedo+world-position+object-picking captured if PT runs"));
+        " trigger=main-capture nextDrawFrame=1 normalDefault=off detailLimit=256 sourceExportLimit=4/128MiB",
+        " scope=far-colour/UV-fallback/terrain-feature/construction; constructionLimit=2048; albedo+world-position+object-picking captured if PT runs"));
     }
   }
 
@@ -55,12 +65,75 @@ namespace material_probe_front {
     return ps && ps->GetName() == "FS_3b550a21753d37e9b42e92496c4e03804032e506";
   }
 
+  static void recordConstruction(const D3D11ContextState& state, const DrawCallState& draw,
+                                 const D3D11CommonShader* vs, const D3D11CommonShader* ps,
+                                 const char* reason) {
+    const auto declares = [](const D3D11CommonShader* shader, const char* name) {
+      const auto* reflection = shader ? shader->GetReflection() : nullptr;
+      return reflection && reflection->isValid() && getNamedConstantProfile(reflection).find(name);
+    };
+    const bool hasProgress = declares(ps, "constructionState");
+    const bool hasUpper = declares(vs, "upperPos");
+    bool hasBase = false;
+    uint32_t gridSlot = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    for (uint32_t slot = 0; ps && slot < textureResourceSlotCount(ps)
+         && slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
+      const auto& name = getTextureResourceName(ps, slot);
+      hasBase |= resourceNameIs(name, "base_map");
+      if (resourceNameIs(name, "grid_map")) gridSlot = slot;
+    }
+    const auto& mat = draw.getMaterialData();
+    if (!hasBase && !hasProgress && !hasUpper && !mat.kenshiConstruction) return;
+    if (constructionRows >= 2048u) { ++constructionSuppressed; return; }
+    ++constructionRows;
+    float progress[4] {}, upper[4] {}, tiling[4] {};
+    const bool progressRead = !state.ps.constantBuffers.empty()
+      && readNamedConstant(state.ps.constantBuffers[0], ps, "constructionState", progress, 1u);
+    const bool tilingRead = !state.ps.constantBuffers.empty()
+      && readNamedConstant(state.ps.constantBuffers[0], ps, "scaffoldTiling", tiling, 1u);
+    const bool upperRead = !state.vs.constantBuffers.empty()
+      && readNamedConstant(state.vs.constantBuffers[0], vs, "upperPos", upper, 2u);
+    const auto* srv = gridSlot < state.ps.shaderResources.views.size()
+      ? state.ps.shaderResources.views[gridSlot].ptr() : nullptr;
+    const Rc<DxvkImageView> grid = srv ? srv->GetImageView() : nullptr;
+    const bool gridBound = grid != nullptr && grid->image() != nullptr;
+    const bool liveContract = KenshiOptions::kenshiConstruction() && mat.getColorTexture().isValid()
+      && progressRead
+      && tilingRead && tiling[0] > 0.0f && tiling[0] <= 1024.0f
+      && upperRead && upper[0] > 0.0f && gridBound;
+    const auto& cached = constructionCache;
+    const auto& geo = draw.getGeometryData();
+    KENSHI_DIAGNOSTIC_INFO(str::format("[ConstructionProbe V805] ticket=", ticket,
+      " id=", draw.drawCallID, " phase=", reason ? reason : "final",
+      " vs=", vs ? vs->GetName() : "none", " ps=", ps ? ps->GetName() : "none",
+      " albedoKey=", mat.getColorTexture().getUniqueKey(),
+      " albedoValid=", mat.getColorTexture().isValid(), " option=", KenshiOptions::kenshiConstruction(),
+      " progressDeclared=", hasProgress, " upperDeclared=", hasUpper,
+      " progressRead=", progressRead, " state=", progress[0],
+      " tilingRead=", tilingRead, " tiling=", tiling[0],
+      " upperRead=", upperRead, " upper=[", upper[0], ",", upper[1], "]",
+      " gridSlot=", gridSlot, " gridBound=", gridBound,
+      " gridKey=", gridBound ? TextureRef(grid).getUniqueKey() : 0,
+      " liveContract=", liveContract, " translated=", mat.kenshiConstruction,
+      " translatedParams=[", mat.kenshiConstructionParams.x, ",", mat.kenshiConstructionParams.y,
+      ",", mat.kenshiConstructionParams.z, "] translatedGrid=", mat.kenshiConstructionGridTexture.getUniqueKey(),
+      " cacheExamined=", cached.examined, " cacheEnabled=", cached.enabled,
+      " cacheContextValid=", cached.contextValid, " cacheKeyValid=", cached.keyValid,
+      " cacheHit=", cached.hit, " cachedConstruction=", cached.construction,
+      " cachedParams=[", cached.params.x, ",", cached.params.y, ",", cached.params.z,
+      "] cachedGrid=", cached.gridKey,
+      " vertices=", geo.vertexCount, " indices=", geo.indexCount,
+      " uvBuffer=", geo.texcoordBuffer.defined(),
+      " o2wColumns=[", matrix(draw.getTransformData().objectToWorld), "]"));
+  }
+
   template<typename Emit>
   static void record(Emit emit, const D3D11ContextState& state,
                      const DrawCallState& draw, const char* reason) {
     if (!kenshi_telemetry::enabled() || !armed || !beginQueued) return;
     const auto* ps = state.ps.shader.ptr() ? state.ps.shader->GetCommonShader() : nullptr;
     const auto* vs = state.vs.shader.ptr() ? state.vs.shader->GetCommonShader() : nullptr;
+    recordConstruction(state, draw, vs, ps, reason);
     const bool isFarTerrain = farShader(ps);
     // Startup terrain-params logging can expire before the selected rock is reached; use the native
     // family even when the translated terrain marker is missing.

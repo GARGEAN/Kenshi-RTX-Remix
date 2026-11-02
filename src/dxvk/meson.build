@@ -348,6 +348,8 @@ dxvk_src = files([
   'rtx_render/rtx_texture_manager.cpp',
   'rtx_render/rtx_texture_manager.h',
   'rtx_render/rtx_tone_mapping.cpp',
+  'rtx_render/rtx_plus_tonemap.cpp',
+  'rtx_render/rtx_plus_tonemap.h',
   'rtx_render/rtx_tone_mapping.h',
   'rtx_render/rtx_types.cpp',
   'rtx_render/rtx_types.h',

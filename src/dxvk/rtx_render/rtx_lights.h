@@ -341,7 +341,8 @@ private:
 struct RtCylinderLight {
   RtCylinderLight(
     const Vector3& position, float radius, const Vector3& axis, float axisLength,
-    const Vector3& radiance, float volumetricRadianceScale = kVolumetricRadianceScaleDefaultValue);
+    const Vector3& radiance, float volumetricRadianceScale = kVolumetricRadianceScaleDefaultValue,
+    const XXH64_hash_t forceHash = kForceHashDefaultValue);
   // A function to try to create the Cylinder Light. If creation fails, an empty optional is returned.
   static std::optional<RtCylinderLight> tryCreate(
     const Vector3& position, float radius, const Vector3& axis, float axisLength,
@@ -384,6 +385,7 @@ struct RtCylinderLight {
   }
 private:
   static constexpr float kVolumetricRadianceScaleDefaultValue{ 1.0f };
+  static constexpr XXH64_hash_t kForceHashDefaultValue{ kEmptyHash };
 
   static bool validateParameters(
     const Vector3& position, float radius, const Vector3& axis, float axisLength,
@@ -656,8 +658,8 @@ struct RtLight {
   // Set on the sun light injected by the atmosphere system. Upstream also
   // encodes this as a distant-light GPU flag so NEE can multiply the light's
   // contribution by the per-pixel cloud-on-terrain transmittance. That encoding
-  // is not wired here yet - our writeGPUData predates the flag parameter - so
-  // the field currently only marks the light on the CPU side.
+  // is not wired here. V826 uses this marker to identify Kenshi's injected sun
+  // when the light manager packs the spatial-biome flag.
   bool atmosphereCloudShadowed = false;
 
 private:

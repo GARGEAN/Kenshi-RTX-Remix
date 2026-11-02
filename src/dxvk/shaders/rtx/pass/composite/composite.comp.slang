@@ -36,6 +36,7 @@
 #include "rtx/concept/surface/alpha_blend_surface.slangh"
 #include "rtx/utility/geometry_flags.slangh"
 
+#define KENSHI_PHYSICAL_FOG_VOLUMES
 #include "rtx/algorithm/volume_composite_helpers.slangh"
 #include "rtx/algorithm/accumulate.slangh"
 
@@ -247,9 +248,11 @@ void applyVolumetricLighting(
   bool primaryMiss,
   float viewDistance,
   vec3 remodulatedTotalSecondaryRadiance,
-  vec3 sharedRadiance,
+  inout vec3 sharedRadiance,
+  out vec3 kenshiSkyRadiance,
   out vec3 volumetricPreintegratedRadiance,
   out vec3 volumeAttenuation,
+  out float kenshiTransmittance,
   out vec3 alphaBlendOutput,
   out float backgroundAlpha,
   out vec3 radianceOutput,
@@ -274,7 +277,18 @@ void applyVolumetricLighting(
     integrateVolumetricNEE(
       randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
       cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, primaryMiss, cameraGetWorldPosition(cb.camera), viewDistance, primaryRayDirections.worldDirection,
-      volumetricPreintegratedRadiance, volumeAttenuation);
+      volumetricPreintegratedRadiance, volumeAttenuation,
+      kenshiTransmittance);
+  }
+
+  // Shared radiance mixes sky with foreground emission. Isolate only its sky
+  // component, so opaque local fog cannot leak sky or erase nearby particles.
+  // No intersection keeps the original composition, including the alpha path.
+  kenshiSkyRadiance = vec3(0);
+  if (primaryMiss && kenshiTransmittance < 1.0f)
+  {
+    kenshiSkyRadiance = PrimarySkyRadiance[pixelCoordinate].rgb;
+    sharedRadiance = max(sharedRadiance - kenshiSkyRadiance, vec3(0));
   }
 
   // Stochastic alpha blend
@@ -345,10 +359,12 @@ void applyVolumetricLighting(
         
         vec3 alphaVolumetricPreintegratedRadiance = vec3(0.0f, 0.0f, 0.0f);
         vec3 alphaVolumetricAttenuation = vec3(1.0f, 1.0f, 1.0f);
+        float alphaKenshiTransmittance;
         integrateVolumetricNEE(
           randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
           cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, false, cameraGetWorldPosition(cb.camera), surface.hitT, primaryRayDirections.worldDirection,
-          alphaVolumetricPreintegratedRadiance, alphaVolumetricAttenuation);
+          alphaVolumetricPreintegratedRadiance, alphaVolumetricAttenuation,
+          alphaKenshiTransmittance);
 
         alphaBlendOutput *= alphaVolumetricAttenuation * (1 - backgroundAlpha);
         alphaBlendOutput += alphaVolumetricPreintegratedRadiance * (1 - backgroundAlpha);
@@ -393,6 +409,10 @@ void applyVolumetricLighting(
     radianceOutput += volumetricPreintegratedRadiance;
     radianceOutput += remodulatedTotalSecondaryRadiance * volumeAttenuation;
   }
+
+  // Do not restore a volumetric source term that the output controls excluded.
+  if (cb.outputParticleLayer && !(cb.outputSecondarySignalToParticleLayer && cb.compositeVolumetricLight))
+    volumetricPreintegratedRadiance = vec3(0);
 }
 
 void applySkyContribution(
@@ -426,6 +446,8 @@ void applyFog(
   bool primaryMiss,
   CameraDirections primaryRayDirections,
   float viewDistance,
+  vec3 volumetricPreintegratedRadiance,
+  vec3 volumeAttenuation,
   inout vec3 radianceOutput,
   inout vec4 particleLayerOutput)
 {
@@ -435,13 +457,14 @@ void applyFog(
   const vec4 kenshiFog = calculateKenshiFog(viewDistance, primaryMiss, primaryRayDirections.worldDirection);
   if (kenshiFog.a > 0.0f)
   {
-    radianceOutput = lerp(radianceOutput, kenshiFog.rgb, kenshiFog.a);
+    radianceOutput = compositeKenshiFogBehindVolumes(
+      radianceOutput, kenshiFog, volumetricPreintegratedRadiance, volumeAttenuation);
   }
 
   // Local fog volumes are applied after the distance fog (whose alpha saturates to 1 by ~15500 units and
   // would otherwise overwrite them), and to sky pixels too: the game's volume shaders substitute farClip
   // for an empty depth (`distance = distance==0 ? farClip : distance`) and integrate across the sky.
-  if (cb.kenshiFogVolumeCount > 0u)
+  if (cb.kenshiFogVolumeCount > 0u && cb.kenshiPhysicalFogVolumes == 0u)
   {
     const vec3 volCameraPos = cameraGetWorldPosition(cb.camera);
     const vec3 volViewRay = normalize(primaryRayDirections.worldDirection);
@@ -552,13 +575,16 @@ vec4 compositeResult(
 
   vec3 volumetricPreintegratedRadiance;
   vec3 volumeAttenuation;
+  float kenshiTransmittance;
   vec3 alphaBlendOutput;
   float backgroundAlpha;
   vec3 radianceOutput;
+  vec3 kenshiSkyRadiance;
   applyVolumetricLighting(
     pixelCoordinate, randomState, primaryRayDirections, primaryMiss, viewDistance,
-    remodulatedTotalSecondaryRadiance, sharedRadiance,
-    volumetricPreintegratedRadiance, volumeAttenuation, alphaBlendOutput, backgroundAlpha,
+    remodulatedTotalSecondaryRadiance, sharedRadiance, kenshiSkyRadiance,
+    volumetricPreintegratedRadiance, volumeAttenuation,
+    kenshiTransmittance, alphaBlendOutput, backgroundAlpha,
     radianceOutput, particleLayerOutput);
 
   // Calculate final combined radiance output
@@ -568,12 +594,14 @@ vec4 compositeResult(
 
   // Note: Shared radiance should always be pre-attenuated so no need to factor that in here - it contains multiple layers of signal so each contribution must be attenuated inline.
   radianceOutput += sharedRadiance;
+  radianceOutput += kenshiSkyRadiance * kenshiTransmittance;
 
   // Add sky radiance
   applySkyContribution(pixelCoordinate, primaryRayDirections, primaryMiss, volumeAttenuation, radianceOutput);
 
   // Apply fog 
-  applyFog(pixelCoordinate, primaryMiss, primaryRayDirections, viewDistance, radianceOutput, particleLayerOutput);
+  applyFog(pixelCoordinate, primaryMiss, primaryRayDirections, viewDistance,
+    volumetricPreintegratedRadiance, volumeAttenuation, radianceOutput, particleLayerOutput);
 
   vec4 finalOutput = vec4(radianceOutput * backgroundAlpha + alphaBlendOutput, 1);
   if (cb.outputParticleLayer)

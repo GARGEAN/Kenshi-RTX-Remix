@@ -22,11 +22,19 @@
 */
 
 #include <algorithm>
+#include <map>
+#include <chrono>
 
 #include "dxvk_device.h"
 #include "dxvk_memory.h"
+#include "dxvk_memory_trace.h"
 
 namespace dxvk {
+
+  // V854: cumulative diagnostics only; no allocation ownership or policy state.
+  static std::atomic<uint64_t> s_rtPlacementSearches { 0 }, s_rtPlacementReuses { 0 };
+  static std::atomic<uint64_t> s_rtPlacementChanges { 0 }, s_rtAlignmentRescues { 0 };
+  static std::atomic<uint64_t> s_rtPlacementHoles { 0 }, s_rtPlacementNs { 0 };
 
 DxvkMemoryStats& DxvkMemoryStats::operator=(const DxvkMemoryStats& other)
 {
@@ -256,37 +264,31 @@ DxvkMemory::DxvkMemory() { }
           VkDeviceSize             align,
           DxvkMemoryFlags          hints,
           DxvkMemoryStats::Category category) {
-    // Property flags must be compatible. This could
-    // be refined a bit in the future if necessary.
+    const auto placement = findAllocation(flags, size, align, hints);
+    return placement ? allocSlice(placement, category) : DxvkMemory();
+  }
+
+
+  DxvkMemoryPlacement DxvkMemoryChunk::findAllocation(
+          VkMemoryPropertyFlags flags,
+          VkDeviceSize size, VkDeviceSize alignment,
+          DxvkMemoryFlags hints, bool compareLegacy) const {
     if (m_memory.memFlags != flags || !checkHints(hints))
-      return DxvkMemory();
-    
-    // If the chunk is full, return
-    if (m_freeList.size() == 0)
-      return DxvkMemory();
-    
-    // Select the slice to allocate from in a worst-fit
-    // manner. This may help keep fragmentation low.
-    auto bestSlice = m_freeList.begin();
-    
-    for (auto slice = m_freeList.begin(); slice != m_freeList.end(); slice++) {
-      if (slice->length == size) {
-        bestSlice = slice;
-        break;
-      } else if (slice->length > bestSlice->length) {
-        bestSlice = slice;
+      return {};
+    return findMemoryPlacement(m_freeList, size, alignment, compareLegacy);
       }
-    }
-    
-    // We need to align the allocation to the requested alignment
+
+
+  DxvkMemory DxvkMemoryChunk::allocSlice(
+          const DxvkMemoryPlacement& placement,
+          DxvkMemoryStats::Category category) {
+    assert(placement && placement.slice < m_freeList.size());
+    const auto bestSlice = m_freeList.begin() + placement.slice;
     const VkDeviceSize sliceStart = bestSlice->offset;
     const VkDeviceSize sliceEnd   = bestSlice->offset + bestSlice->length;
-    
-    const VkDeviceSize allocStart = dxvk::align(sliceStart,        align);
-    const VkDeviceSize allocEnd   = dxvk::align(allocStart + size, align);
-    
-    if (allocEnd > sliceEnd)
-      return DxvkMemory();
+    const VkDeviceSize allocStart = placement.offset;
+    const VkDeviceSize allocEnd   = placement.offset + placement.length;
+    assert(allocStart >= sliceStart && allocEnd <= sliceEnd);
     
     // We can use this slice, but we'll have to add
     // the unused parts of it back to the free list.
@@ -351,7 +353,8 @@ DxvkMemory::DxvkMemory() { }
       DxvkMemoryFlag::Small,
       DxvkMemoryFlag::GpuReadable,
       DxvkMemoryFlag::GpuWritable,
-      DxvkMemoryFlag::Transient);
+      DxvkMemoryFlag::Transient,
+      DxvkMemoryFlag::RtScene);
 
     if (hints.test(DxvkMemoryFlag::IgnoreConstraints))
       mask = DxvkMemoryFlags();
@@ -416,7 +419,7 @@ DxvkMemory::DxvkMemory() { }
   
   
   DxvkMemoryAllocator::~DxvkMemoryAllocator() {
-    
+    memory_trace::record({ 'Z', 0, uint64_t(uintptr_t(this)) });
   }
   
   
@@ -505,6 +508,7 @@ DxvkMemory::DxvkMemory() { }
   
   //// NV-DXVK start: Free unused memory
   void DxvkMemoryAllocator::freeUnusedChunks() {
+    memory_trace::record({ 'E', 0, uint64_t(uintptr_t(this)) });
     for (auto& heap : m_memHeaps) {
       freeEmptyChunks(&heap);
     }
@@ -568,8 +572,43 @@ DxvkMemory::DxvkMemory() { }
       if (devMem.memHandle != VK_NULL_HANDLE)
         memory = DxvkMemory(this, nullptr, type, devMem.memHandle, 0, size, devMem.memPointer, category);
     } else {
-      for (uint32_t i = 0; i < type->chunks.size() && !memory; i++)
-        memory = type->chunks[i]->alloc(flags, size, align, hints, category);
+      // V854: within each block use the smallest aligned hole. For device-local
+      // RT allocations, also choose the fullest compatible block instead of
+      // spreading new allocations across partially occupied blocks. The same
+      // type lock covers selection and consumption; existing bindings never move.
+      const bool packRt = isDeviceLocal && hints.test(DxvkMemoryFlag::RtScene);
+      const bool measure = packRt && kenshi_telemetry::enabled();
+      const auto searchStart = measure ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point();
+      DxvkMemoryPlacement best;
+      uint32_t chosen = UINT32_MAX, firstFit = UINT32_MAX;
+      bool bestEmpty = false, legacyReuse = false;
+      uint64_t holes = 0;
+      for (uint32_t i = 0; i < type->chunks.size(); ++i) {
+        const auto& chunk = type->chunks[i];
+        const auto candidate = chunk->findAllocation(flags, size, align, hints, measure);
+        if (measure) {
+          legacyReuse |= candidate.legacyFits;
+          holes += chunk->m_freeList.size();
+        }
+        if (!candidate) continue;
+        if (firstFit == UINT32_MAX) firstFit = i;
+        const bool empty = chunk->isEmpty();
+        if (preferMemoryChunk(candidate, empty, best, bestEmpty)) {
+          best = candidate; chosen = i; bestEmpty = empty;
+        }
+        if (!packRt) break;
+      }
+      if (best) memory = type->chunks[chosen]->allocSlice(best, category);
+      if (measure) {
+        s_rtPlacementSearches.fetch_add(1, std::memory_order_relaxed);
+        s_rtPlacementReuses.fetch_add(bool(memory), std::memory_order_relaxed);
+        s_rtPlacementChanges.fetch_add(bool(memory) && chosen != firstFit, std::memory_order_relaxed);
+        s_rtAlignmentRescues.fetch_add(bool(memory) && !legacyReuse, std::memory_order_relaxed);
+        s_rtPlacementHoles.fetch_add(holes, std::memory_order_relaxed);
+        s_rtPlacementNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - searchStart).count(), std::memory_order_relaxed);
+      }
       
       if (!memory) {
         DxvkDeviceMemory devMem;
@@ -594,8 +633,13 @@ DxvkMemory::DxvkMemory() { }
       }
     }
 
-    if (memory)
+    if (memory) {
       type->heap->stats.trackMemoryAssigned(category, memory.m_length);
+      memory_trace::record({ 'A', 0, uint64_t(uintptr_t(this)), type->memTypeId,
+        type->heapId, uint64_t(uintptr_t(memory.m_memory)), memory.m_offset, size,
+        align, flags, hints.raw(), uint64_t(category), chunkSize, bool(dedAllocInfo),
+        memory.m_length, bool(type->heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) });
+    }
 
     return memory;
   }
@@ -663,6 +707,14 @@ DxvkMemory::DxvkMemory() { }
 
     type->heap->stats.trackMemoryAllocated(size);
     m_device->adapter()->notifyHeapMemoryAlloc(type->heapId, size);
+    memory_trace::record({ 'T', 0, uint64_t(uintptr_t(this)), type->memTypeId,
+      type->heapId, 0, 0, type->heap->properties.size, 0, type->memType.propertyFlags,
+      0, 0, m_devProps.limits.maxMemoryAllocationCount, 0, type->heap->budget ? type->heap->budget : type->heap->properties.size * 4 / 5,
+      bool(type->heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) });
+    memory_trace::record({ 'B', 0, uint64_t(uintptr_t(this)), type->memTypeId,
+      type->heapId, uint64_t(uintptr_t(result.memHandle)), 0, size, 0, flags,
+      hints.raw(), uint64_t(category), 0, bool(dedAllocInfo), 0,
+      bool(type->heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) });
     return result;
   }
 
@@ -672,6 +724,9 @@ DxvkMemory::DxvkMemory() { }
     // NV-DXVK start: use a per-memory-type mutex
     std::lock_guard<dxvk::mutex> lock(memory.m_type->mutex);
     // NV-DXVK end
+    memory_trace::record({ 'F', 0, uint64_t(uintptr_t(this)), memory.m_type->memTypeId,
+      memory.m_type->heapId, uint64_t(uintptr_t(memory.m_memory)), memory.m_offset,
+      memory.m_length });
     memory.m_type->heap->stats.trackMemoryReleased(memory.m_category, memory.m_length);
 
     if (memory.m_chunk != nullptr) {
@@ -714,6 +769,8 @@ DxvkMemory::DxvkMemory() { }
   void DxvkMemoryAllocator::freeDeviceMemory(
           DxvkMemoryType*       type,
           DxvkDeviceMemory      memory) {
+    memory_trace::record({ 'D', 0, uint64_t(uintptr_t(this)), type->memTypeId,
+      type->heapId, uint64_t(uintptr_t(memory.memHandle)), 0, memory.memSize });
     m_vkd->vkFreeMemory(m_vkd->device(), memory.memHandle, nullptr);
     type->heap->stats.trackMemoryFreed(memory.memSize);
     m_device->adapter()->notifyHeapMemoryFree(type->heapId, memory.memSize);
@@ -785,7 +842,47 @@ DxvkMemory::DxvkMemory() { }
   }
 
 
+  void DxvkMemoryAllocator::logChunkClasses(uint32_t frame) {
+    for (uint32_t typeId = 0; typeId < m_memProps.memoryTypeCount; ++typeId) {
+      auto& type = m_memTypes[typeId];
+      if (!(m_memProps.memoryHeaps[type.heapId].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
+        continue;
+      struct ClassRow { uint32_t chunks = 0, empty = 0, holes = 0; VkDeviceSize bytes = 0, free = 0, largest = 0; };
+      std::map<uint32_t, ClassRow> classes;
+      {
+        // Free lists are not thread-safe. Never hold the type lock while logging.
+        std::lock_guard<dxvk::mutex> lock(type.mutex);
+        for (const auto& chunk : type.chunks) {
+          // IgnoreConstraints only marks how a chunk was created, not its class.
+          auto& row = classes[chunk->m_hints.raw() & ~(1u << uint32_t(DxvkMemoryFlag::IgnoreConstraints))];
+          ++row.chunks;
+          row.bytes += chunk->m_memory.memSize;
+          row.empty += chunk->isEmpty() ? 1u : 0u;
+          for (const auto& slice : chunk->m_freeList) {
+            row.free += slice.length;
+            row.largest = std::max(row.largest, slice.length);
+            ++row.holes;
+          }
+        }
+      }
+      for (const auto& [hints, row] : classes) {
+        KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " chunkClass type=", typeId,
+          " hints=0x", std::hex, hints, std::dec, " chunks=", row.chunks, " emptyChunks=", row.empty,
+          " chunkMiB=", row.bytes >> 20, " freeMiB=", row.free >> 20, " holes=", row.holes,
+          " largestHoleMiB=", row.largest >> 20));
+      }
+    }
+  }
+
+
   void DxvkMemoryAllocator::logMemoryOwnership(uint32_t frame, const char* reason) {
+    KENSHI_DIAGNOSTIC_INFO(str::format("[AllocatorPlacement V854] frame=", frame,
+      " cumulative=1 rtSearches=", s_rtPlacementSearches.load(std::memory_order_relaxed),
+      " rtReuses=", s_rtPlacementReuses.load(std::memory_order_relaxed),
+      " fullerBlockChoices=", s_rtPlacementChanges.load(std::memory_order_relaxed),
+      " legacyMissRecovered=", s_rtAlignmentRescues.load(std::memory_order_relaxed),
+      " holesVisitedUpperBound=", s_rtPlacementHoles.load(std::memory_order_relaxed),
+      " searchUs=", s_rtPlacementNs.load(std::memory_order_relaxed) / 1000));
     const auto driver = m_device->adapter()->getMemoryHeapInfo();
     for (uint32_t heapId = 0; heapId < m_memProps.memoryHeapCount; ++heapId) {
       if (!(m_memProps.memoryHeaps[heapId].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))

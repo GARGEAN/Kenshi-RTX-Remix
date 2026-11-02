@@ -627,7 +627,8 @@ namespace dxvk {
       // Note: it would be preferable to fallback to ReSTIRGI, but that would require delaying that change to the beginning of the next frame
       // to ensure consistent mode state in the frame. That is something to consider in the future. For now this will do for the sake of simpler logic
       Logger::warn(str::format("[RTX Neural Radiance Cache] Neural Radiance Cache per frame setup failed. Switching to importance sampled indirect illumination mode."));
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
+      // DX11_V809: Quality layer - lasts this session, never saved over a chosen NRC.
+      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled, RtxOptionLayer::getQualityLayer());
       
       return;
     }
@@ -788,13 +789,15 @@ namespace dxvk {
 
     if (!checkIsSupported(ctx->getDevice().ptr())) {
       ONCE(Logger::warn("[RTX Neural Radiance Cache] Neural Radiance Cache is not supported. Switching to importance sampled indirect illumination mode."));
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
+      // DX11_V809: Quality layer - lasts this session, never saved over a chosen NRC.
+      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled, RtxOptionLayer::getQualityLayer());
       return false;
     }
 
     if (!initialize(*ctx->getDevice())) {
       Logger::err("[RTX Neural Radiance Cache] Neural Radiance Cache failed to get initialized. Switching to importance sampled indirect illumination mode.");
-      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled);
+      // DX11_V809: Quality layer - lasts this session, never saved over a chosen NRC.
+      RtxOptions::integrateIndirectMode.setDeferred(IntegrateIndirectMode::ImportanceSampled, RtxOptionLayer::getQualityLayer());
       return false;
     }
 

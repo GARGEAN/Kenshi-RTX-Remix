@@ -603,6 +603,11 @@ namespace dxvk {
   }
 
   void RtxOptions::updateRaytraceModePresets(const uint32_t vendorID, const VkDriverId driverID) {
+    // DX11_V809: these modes are startup defaults. With no edit target they were
+    // written into the user layer, replacing the modes saved in user.conf on every
+    // launch; keep them below explicit user choices, like V804's preset fallback.
+    RtxOptionLayerTarget layerTarget(RtxOptionEditTarget::PresetFallback);
+
     // Handle Automatic Raytrace Mode Preset (From configuration/default)
 
     if (RtxOptions::raytraceModePreset() == RaytraceModePreset::Auto) {

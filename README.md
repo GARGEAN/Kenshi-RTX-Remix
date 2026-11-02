@@ -35,6 +35,10 @@ Or just reinstall the game on clear.
 
 After a crash, a file named `remix-dx11-crash-<number>.dmp` is written to `%TEMP%`. Attach it when reporting the crash.
 
+## Diagnostic logs
+
+Off by default. To record logs for a bug report, change the line `rtx.dx11.kenshiTelemetry = False` in `user.conf` to `True` and restart the game. Logs are then written to the game folder, up to about 190 MB per session, and Ctrl+Alt+O records a detailed diagnostic capture. Set it back to `False` and restart to stop logging.
+
 ## Building from source
 
 Requires Visual Studio 2022 with the C++ desktop development workload and Python on `PATH`. In PowerShell, from the repository folder:

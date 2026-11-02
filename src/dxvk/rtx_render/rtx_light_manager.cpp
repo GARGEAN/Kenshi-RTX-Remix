@@ -21,6 +21,10 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include <vector>
+#include <limits>
+#include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <cmath>
 #include <cassert>
 
@@ -32,10 +36,12 @@
 #include "../d3d11/d3d11_state.h"
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/pass/raytrace_args.h"
+#include "rtx/utility/shared_constants.h"
 #include "math.h"
 #include "rtx_lights.h"
 #include "rtx_intersection_test.h"
 #include "rtx_kenshi_options.h"
+#include "rtx_kenshi_light_profiles.h"
 
 /*  Light Manager (blurb)
 * 
@@ -77,6 +83,114 @@ namespace dxvk {
   // to represent something such as a new light index.
   static_assert(LIGHT_INDEX_INVALID == kNewLightIdx, "New light index must match invalid light sentinel value");
 
+  // V842 Kenshi light anti-culling (V841 retracted: its "farthest light = distance
+  // cut" rule kept a lightning flash that ended after a pause).
+  //
+  // V765 assumed Kenshi sends a light exactly while its whole volume (falloff.w)
+  // meets the view, so a missing light whose volume still met the view was "switched
+  // off" and dropped. Run 4904 says otherwise for lamps: they vanished as soon as the
+  // lamp left the screen. Do not assume the boundary - MEASURE it. Every light the
+  // game sends this frame gives `outside / radius` for its centre against the view
+  // (<= 0 inside); the largest value seen is how far outside Kenshi still sends a
+  // light. A light lost at or beyond that boundary was culled; one lost well inside it
+  // was switched off.
+  //
+  // A culled light is kept while its path-traced reach (radius x kReachScale) still
+  // meets the view, if it is a lamp-sized light whose position, radius and cone have
+  // not changed for kStableFrames (brightness may flicker). Lightning-sized lights and
+  // changing lights keep the V765/stock lifetime. TU state: never a class member.
+  namespace kenshi_light_ac {
+    constexpr uint32_t kStableFrames = 120;
+    constexpr float kReachScale = 4.0f;
+    constexpr float kMaxRadius = 5000.0f;      // lamps are far smaller; lightning spans the scene
+    constexpr float kBoundaryMargin = 0.1f;    // in radii
+    constexpr uint32_t kMinBoundarySamples = 200;
+    constexpr size_t kMaxRetained = 256;
+    constexpr uint32_t kMaxDecisionLogs = 400;
+    // V843: positions and cones are reconstructed per frame and jitter slightly, so
+    // V842's exact-hash signature almost never counted a lamp as steady (run 13604:
+    // steady=0 on nearly every loss). Compare against an anchor with tolerances.
+    constexpr float kMoveTolerance = 1.0f;          // game units
+    constexpr float kDirectionTolerance = 0.9995f;  // cos ~1.8 degrees
+    constexpr float kConeTolerance = 0.01f;
+    constexpr float kRadiusTolerance = 0.01f;       // relative
+    struct State {
+      uint32_t stableFrames = 0, lastSeen = 0;
+      uint32_t lossOf = ~0u;   // frameLastTouched of the loss episode classified
+      bool culled = false;
+      bool valid = false, shaped = false;
+      Vector3 anchor, direction;
+      float cosCone = 0.0f, radius = 0.0f;
+    };
+    std::unordered_map<XXH64_hash_t, State> states;
+    std::unordered_set<XXH64_hash_t> retained;
+    float boundary = -1.0e30f;                 // learned; persists across scene clears
+    uint32_t boundarySamples = 0;
+    uint32_t retainedMax = 0, retainedCulled = 0, lostCulled = 0, lostSwitchedOff = 0, decisionLogs = 0;
+
+    void reset() {
+      states.clear();
+      retained.clear();
+    }
+
+    // Brightness is excluded so flickering fires stay eligible. A light that moves
+    // more than kMoveTolerance, turns, or changes cone or radius starts over.
+    void observe(XXH64_hash_t key, const RtLight& light, const Vector3& position, float kenshiRadius, uint32_t frame) {
+      bool shaped = false;
+      Vector3 direction(0.0f, 0.0f, 0.0f);
+      float cosCone = 0.0f;
+      if (light.getType() == RtLightType::Sphere && light.getSphereLight().getShaping().getEnabled()) {
+        shaped = true;
+        direction = light.getSphereLight().getShaping().getDirection();
+        cosCone = light.getSphereLight().getShaping().getCosConeAngle();
+      }
+      State& state = states[key];
+      const bool same = state.valid && shaped == state.shaped
+        && length(position - state.anchor) <= kMoveTolerance
+        && std::abs(kenshiRadius - state.radius) <= kRadiusTolerance * std::max(state.radius, 1.0f)
+        && (!shaped || (dot(direction, state.direction) >= kDirectionTolerance
+                        && std::abs(cosCone - state.cosCone) <= kConeTolerance));
+      if (same) {
+        if (state.lastSeen != frame) ++state.stableFrames;
+      } else {
+        state.valid = true;
+        state.shaped = shaped;
+        state.anchor = position;
+        state.direction = direction;
+        state.cosCone = cosCone;
+        state.radius = kenshiRadius;
+        state.stableFrames = 0;
+      }
+      state.lastSeen = frame;
+    }
+
+    // addLight's similar-light path re-keys a light whose position hash moved; carry
+    // its history with it.
+    void rekey(XXH64_hash_t from, XXH64_hash_t to) {
+      const auto it = states.find(from);
+      if (it == states.end() || from == to) return;
+      State moved = it->second;
+      states.erase(it);
+      states[to] = moved;
+    }
+
+    bool stable(XXH64_hash_t key) {
+      const auto it = states.find(key);
+      return it != states.end() && it->second.stableFrames >= kStableFrames;
+    }
+
+    // Signed distance of the centre outside the view's side and near planes (the
+    // frustum's planes point inward and are normalised), in units of the radius.
+    float outsideRatio(cFrustum& frustum, const Vector3& center, float radius) {
+      float outside = -std::numeric_limits<float>::infinity();
+      for (uint32_t plane = PLANE_LEFT; plane <= PLANE_NEAR; ++plane) {
+        const float4& p = frustum.GetPlane(plane);
+        outside = std::max(outside, -(p.x * center.x + p.y * center.y + p.z * center.z + p.w));
+      }
+      return outside / radius;
+    }
+  }
+
   LightManager::LightManager(DxvkDevice* device)
     : CommonDeviceObject(device) {
   }
@@ -89,6 +203,7 @@ namespace dxvk {
       m_lightDebugUILock.lock();
     }
     m_lights.clear();
+    kenshi_light_ac::reset();
     m_linearizedLights.clear();
     m_lightDebugUILock.unlock();
   }
@@ -113,7 +228,13 @@ namespace dxvk {
     for (auto it = m_lights.begin(); it != m_lights.end();) {
       const RtLight& light = it->second;
       if (light.isMarkedForGarbageCollection()) {
+        kenshi_light_ac::states.erase(it->first);
         it = m_lights.erase(it);
+        continue;
+      }
+      // V841: a stable Kenshi light the sweep chose to keep this frame.
+      if (kenshi_light_ac::retained.count(it->first)) {
+        ++it;
         continue;
       }
       const uint32_t frameLastTouched = light.getFrameLastTouched();
@@ -122,10 +243,12 @@ namespace dxvk {
            frameLastTouched + RtxOptions::AntiCulling::Light::numFramesToExtendLightLifetime() <= currentFrame)) {
         if (light.isDynamic || suppressLightKeeping()) {
           if (light.getFrameLastTouched() < currentFrame) {
+            kenshi_light_ac::states.erase(it->first);
             it = m_lights.erase(it);
             continue;
           }
         } else if ((light.isStaticCount < framesToSleep) && (frameLastTouched + framesToKeep) <= currentFrame) {
+          kenshi_light_ac::states.erase(it->first);
           it = m_lights.erase(it);
           continue;
         }
@@ -203,15 +326,40 @@ namespace dxvk {
     uint32_t s_klgStale = 0;
     uint32_t s_klgStaleAgeMax = 0;
     uint32_t s_klgDropped = 0;
+    uint32_t s_kenshiProfileLayout = 0;
   }
 
   void LightManager::kenshiLightSweep(RtCamera& camera) {
     ScopedCpuProfileZone();
 
+    // DX11_V849_KENSHI_LIGHT_PROFILES. A Light Types shape or Solo change made this
+    // frame's Kenshi lights under new identities, or left a type out. Drop every
+    // Kenshi light this frame did not send: an old sphere would otherwise stand
+    // behind its new tube, or a hidden type stay lit off-screen, for as long as V843
+    // keeps culled lamps. Lamps out of view return when Kenshi next sends them.
+    const uint32_t profileLayout = kenshi_light_profiles::layoutGeneration();
+    if (profileLayout != s_kenshiProfileLayout) {
+      s_kenshiProfileLayout = profileLayout;
+      const uint32_t frame = m_device->getCurrentFrameId();
+      for (auto it = m_lights.begin(); it != m_lights.end();) {
+        const RtLight& light = it->second;
+        if (light.getLightAntiCullingType() == RtLightAntiCullingType::GameLight
+         && light.getSphereLightReplacementOriginalRadius() > 0.0f
+         && light.getFrameLastTouched() != frame) {
+          kenshi_light_ac::states.erase(it->first);
+          it = m_lights.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+
     const bool drop = KenshiOptions::kenshiLightDropWhenVisible();
     const bool stats = (kenshi_telemetry::enabled() && KenshiOptions::kenshiLightGcStats());
+    const bool keep = KenshiOptions::kenshiLightAntiCulling();
 
-    if (!drop && !stats) {
+    kenshi_light_ac::retained.clear();
+    if (!drop && !stats && !keep) {
       return;
     }
 
@@ -220,6 +368,23 @@ namespace dxvk {
     const float margin = std::max(KenshiOptions::kenshiLightCullMargin(), 1.0f);
 
     cFrustum& frustum = camera.getLightAntiCullingFrustum();
+
+    // V842: learn how far outside the view Kenshi still sends a light. Camera cuts
+    // are skipped: lights sent for the previous camera would inflate the boundary.
+    if (keep && !camera.isCameraCut()) {
+      for (const auto& [key, light] : m_lights) {
+        if (light.getFrameLastTouched() != currentFrame
+         || light.getLightAntiCullingType() != RtLightAntiCullingType::GameLight
+         || !(light.getSphereLightReplacementOriginalRadius() > 0.0f))
+          continue;
+        const float ratio = kenshi_light_ac::outsideRatio(frustum,
+          light.getSphereLightReplacementOriginalPosition(), light.getSphereLightReplacementOriginalRadius());
+        if (std::isfinite(ratio)) {
+          kenshi_light_ac::boundary = std::max(kenshi_light_ac::boundary, std::min(ratio, 2.0f));
+          ++kenshi_light_ac::boundarySamples;
+        }
+      }
+    }
 
     for (auto it = m_lights.begin(); it != m_lights.end();) {
       RtLight& light = it->second;
@@ -253,8 +418,60 @@ namespace dxvk {
         s_klgStaleAgeMax = std::max(s_klgStaleAgeMax, age);
       }
 
+      // V842: classify the loss once per episode, then keep a culled lamp while its
+      // path-traced reach meets the view. See kenshi_light_ac.
+      if (keep && kenshi_light_ac::boundarySamples >= kenshi_light_ac::kMinBoundarySamples) {
+        const Vector3 position = light.getSphereLightReplacementOriginalPosition();
+        const float radius = light.getSphereLightReplacementOriginalRadius();
+        auto& state = kenshi_light_ac::states[it->first];
+        const bool lampSized = radius <= kenshi_light_ac::kMaxRadius;
+        const bool steady = state.stableFrames >= kenshi_light_ac::kStableFrames;
+        if (state.lossOf != light.getFrameLastTouched()) {
+          state.lossOf = light.getFrameLastTouched();
+          const float ratio = kenshi_light_ac::outsideRatio(frustum, position, radius);
+          state.culled = ratio >= kenshi_light_ac::boundary - kenshi_light_ac::kBoundaryMargin;
+          ++(state.culled ? kenshi_light_ac::lostCulled : kenshi_light_ac::lostSwitchedOff);
+          if (stats && kenshi_light_ac::decisionLogs < kenshi_light_ac::kMaxDecisionLogs) {
+            ++kenshi_light_ac::decisionLogs;
+            KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiLightAC V842] loss frame=", currentFrame,
+              " radius=", radius, " distance=", length(position - camera.getPosition(false)),
+              " outsideRatio=", ratio, " boundary=", kenshi_light_ac::boundary,
+              " culled=", state.culled ? 1u : 0u, " steady=", steady ? 1u : 0u, " lampSized=", lampSized ? 1u : 0u,
+              " -> ", !lampSized ? "lightning-sized: drop"
+                    : state.culled && steady ? "keep while reach meets view"
+                    : state.culled ? "culled: stock timer" : "switched off"));
+          }
+        }
+        // V843: a light the size of a lightning flash spans the scene; once Kenshi
+        // stops sending it, it is gone, culled or not. Never let it linger.
+        if (!lampSized) {
+          if (age >= grace) {
+            if (stats) ++s_klgDropped;
+            kenshi_light_ac::states.erase(it->first);
+            it = m_lights.erase(it);
+            continue;
+          }
+          ++it;
+          continue;
+        }
+        // V843: Kenshi culls at its measured boundary (run 13604: 0.999 radii), so a
+        // lamp lost there was culled, not switched off - V765's drop (radius x 1.25)
+        // removed exactly these. Steady ones are kept while their reach meets the
+        // view; the rest fall to the stock anti-culling timers.
+        if (state.culled) {
+          if (steady && kenshi_light_ac::retained.size() < kenshi_light_ac::kMaxRetained
+              && sphereIntersectsFrustum(frustum, position, radius * kenshi_light_ac::kReachScale)) {
+            kenshi_light_ac::retained.insert(it->first);
+            if (stats) ++kenshi_light_ac::retainedCulled;
+          }
+          ++it;
+          continue;
+        }
+      }
+
       if (drop && reachesView && age >= grace) {
         if (stats) ++s_klgDropped;
+        kenshi_light_ac::states.erase(it->first);
         it = m_lights.erase(it);
         continue;
       }
@@ -263,6 +480,15 @@ namespace dxvk {
     }
 
     if (stats) ++s_klgFrames;
+    kenshi_light_ac::retainedMax = std::max<uint32_t>(kenshi_light_ac::retainedMax,
+      uint32_t(kenshi_light_ac::retained.size()));
+    // Lights renamed by similar-light matching leave their old state behind.
+    if ((currentFrame & 1023u) == 0u) {
+      for (auto it = kenshi_light_ac::states.begin(); it != kenshi_light_ac::states.end();) {
+        if (currentFrame - it->second.lastSeen > 4096u && !m_lights.count(it->first)) it = kenshi_light_ac::states.erase(it);
+        else ++it;
+      }
+    }
 
     const uint32_t interval = KenshiOptions::kenshiLightGcStatsInterval();
     if (stats && interval > 0u && s_klgFrames >= interval) {
@@ -278,7 +504,16 @@ namespace dxvk {
         " noSleep=", KenshiOptions::kenshiLightNoSleep() ? 1u : 0u,
         " drop=", drop ? 1u : 0u,
         " grace=", grace,
-        " margin=", margin));
+        " margin=", margin,
+        " keep=", keep ? 1u : 0u,
+        " boundary=", kenshi_light_ac::boundary,
+        " boundarySamples=", kenshi_light_ac::boundarySamples,
+        " lostCulled=", kenshi_light_ac::lostCulled,
+        " lostSwitchedOff=", kenshi_light_ac::lostSwitchedOff,
+        " retainedMax=", kenshi_light_ac::retainedMax,
+        " retainedFrames=", kenshi_light_ac::retainedCulled));
+      kenshi_light_ac::retainedMax = kenshi_light_ac::retainedCulled = 0;
+      kenshi_light_ac::lostCulled = kenshi_light_ac::lostSwitchedOff = 0;
 
       s_klgFrames = 0;
       s_klgSeen = 0;
@@ -541,6 +776,14 @@ namespace dxvk {
         size_t dataOffset = newBufferIdx * kLightGPUSize;
         assert(dataOffset < lightsGPUSize);
         light.writeGPUData(m_lightsGPUData.data(), dataOffset);
+        // V826: tag only Kenshi's injected sun, leaving other distant lights alone.
+        if (light.getType() == RtLightType::Distant && light.atmosphereCloudShadowed
+         && RtxOptions::kenshiSunDrive() && RtxOptions::skyMode() == SkyMode::SkyboxRasterization) {
+          uint32_t flags;
+          std::memcpy(&flags, m_lightsGPUData.data() + dataOffset - sizeof(flags), sizeof(flags));
+          flags |= LIGHT_FLAG_KENSHI_BIOME_SUN;
+          std::memcpy(m_lightsGPUData.data() + dataOffset - sizeof(flags), &flags, sizeof(flags));
+        }
 
         // Update the position in buffer for next frame
         light.setBufferIdx(newBufferIdx);
@@ -673,7 +916,8 @@ namespace dxvk {
     return addLight(rtLight, antiCullingType);
   }
 
-  void LightManager::addGameLight(const Dx11LightType type, const RtLight& rtLight, const float kenshiCullRadius) {
+  void LightManager::addGameLight(const Dx11LightType type, const RtLight& rtLight, const float kenshiCullRadius,
+                                  const Vector3& kenshiOrigin) {
     switch (type) {
     case DX11_LIGHT_DIRECTIONAL:
       if (ignoreGameDirectionalLights())
@@ -694,18 +938,27 @@ namespace dxvk {
       break;
     }
 
-    // A Kenshi harvest carries the game's own volume radius; park it in the anti-culling union so
-    // kenshiLightSweep can ask whether the game would still draw this light. The union only survives
-    // RtLight::copyFrom under the GameLight type, hence GameLight for spots as well as points (also truer
-    // for stock light anti-culling, which would otherwise test the fixed 4.0 radius).
-    const bool carryKenshiRadius =
-      kenshiCullRadius > 0.0f && rtLight.getType() == RtLightType::Sphere;
+    // DX11_V765_KENSHI_LIGHT_GC. A Kenshi harvest carries the game's own volume
+    // radius; park it in the anti-culling union so kenshiLightSweep can ask
+    // whether the game would still be drawing this light. The union only
+    // survives RtLight::copyFrom under the GameLight type, hence GameLight here
+    // for spots as well as points - which is also the truer answer for stock
+    // light anti-culling, since that path otherwise tests the fixed 4.0 sphere
+    // radius rather than the light's actual reach.
+    //
+    // DX11_V849: tubes too - the union holds a position and a radius whatever the
+    // light's shape - and that position is the game's own, so a profile's offset
+    // never moves where lifetime, culling or V842's measured boundary look.
+    const bool carryKenshiRadius = kenshiCullRadius > 0.0f;
 
     RtLight* added = nullptr;
 
     if (carryKenshiRadius) {
-      rtLight.cacheLightReplacementAntiCullingProperties(rtLight.getPosition(), kenshiCullRadius);
+      rtLight.cacheLightReplacementAntiCullingProperties(kenshiOrigin, kenshiCullRadius);
       added = addLight(rtLight, RtLightAntiCullingType::GameLight);
+      if (added != nullptr)
+        kenshi_light_ac::observe(rtLight.getTransformedHash(), rtLight, kenshiOrigin, kenshiCullRadius,
+          m_device->getCurrentFrameId());
     } else if (RtxOptions::AntiCulling::isLightAntiCullingEnabled() && type == DX11_LIGHT_POINT) {
       // Cache the sphere light data into replacement properties so we can unify the game light and light replacement into a single case in LightManager::garbageCollection
       rtLight.cacheLightReplacementAntiCullingProperties(rtLight.getSphereLight());
@@ -804,6 +1057,7 @@ namespace dxvk {
       assert(addedSuccessfully);
 
       if (similarLight.has_value()) {
+        kenshi_light_ac::rekey(similarLight.value()->first, rtLight.getTransformedHash());
         // Copy/interpolate any state we like from the similar light.
         updateLight(similarLight.value()->second, localLight);
 
@@ -953,3 +1207,5 @@ namespace dxvk {
   }
 
 }  // namespace dxvk
+
+#include "rtx_kenshi_light_profiles.inl"

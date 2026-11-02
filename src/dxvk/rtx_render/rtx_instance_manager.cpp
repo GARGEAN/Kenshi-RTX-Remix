@@ -1013,7 +1013,24 @@ namespace dxvk {
     instance.m_vkInstance.instanceCustomIndex |= ((uint32_t)material.getType() << CUSTOM_INDEX_MATERIAL_TYPE_BIT);
 
     // Fetch the material from the cache
+    const uint32_t previousSurfaceMaterialIndex = instance.surface.surfaceMaterialIndex;
     m_pResourceCache->find(material, instance.surface.surfaceMaterialIndex);
+
+    // DX11_V836_MATERIAL_INDEX_CHANGE_IS_A_SCENE_CHANGE: the surface-material
+    // buffer is uploaded only when the scene generation moved (AccelManager's
+    // fast path assumes material data is "normally identical to last frame"),
+    // and updateInstance bumps it only when the material HASH changes. Kenshi's
+    // character materials all hash to 0 (hashless textures, materialInstanceIdentity
+    // off), so a face preset or race swap rebound the instance to a new material
+    // that never reached the GPU: path tracing kept the previous material, then
+    // showed black once its texture slots were released 600 frames later (V835
+    // probe: draw and bound textures matched on every line). Rebinding to a
+    // different material IS a scene change, and a surface whose material changed.
+    if (instance.surface.surfaceMaterialIndex != previousSurfaceMaterialIndex) {
+      if (previousSurfaceMaterialIndex != kSurfaceInvalidSurfaceMaterialIndex)
+        instance.surface.hasMaterialChanged = true;
+      notifySceneChanged();
+    }
   }
 
   // Updates the state of the instance with the draw call inputs
@@ -1103,6 +1120,9 @@ namespace dxvk {
         currentInstance.surface.blendConstant = drawCall.getMaterialData().blendConstant;
         // Under-construction marker: a surface flag, since the opaque material's flags field is full.
         currentInstance.surface.kenshiConstruction = drawCall.getMaterialData().kenshiConstruction;
+        // DX11_V829: the draw's wetness rule, another flags0 field.
+        currentInstance.surface.kenshiWetMode = drawCall.getMaterialData().kenshiWetMode;
+        currentInstance.surface.kenshiEntityWetness = drawCall.getMaterialData().kenshiEntityWetness;
         currentInstance.surface.alphaState = alphaState;
         currentInstance.surface.isAnimatedWater = currentInstance.testCategoryFlags(InstanceCategories::AnimatedWater);
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());

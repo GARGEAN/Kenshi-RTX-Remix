@@ -39,6 +39,9 @@ Texture2D<float2> SharedRadianceRG;
 layout(binding = COMPOSITE_SHARED_RADIANCE_B_INPUT)
 Texture2D<float> SharedRadianceB;
 
+layout(binding = COMPOSITE_PRIMARY_SKY_RADIANCE_INPUT)
+Texture2D<float4> PrimarySkyRadiance;
+
 layout(binding = COMPOSITE_PRIMARY_ATTENUATION_INPUT)
 RWTexture2D<uint> PrimaryAttenuation;
 layout(binding = COMPOSITE_PRIMARY_SPECULAR_ALBEDO_INPUT)

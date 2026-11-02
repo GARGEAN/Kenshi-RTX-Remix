@@ -12,18 +12,60 @@ namespace dxvk {
       const void* wrapper = nullptr;
       float position[3] = {};
       double radiusSquared = 0;
+      // V844: the sun-shadow check (V840) for terrain. Beyond the radius and within
+      // the shadow distance, a rejected node is offered to the native classifier
+      // again with its box swept along the sunlight.
+      double shadowSquared = 0;
+      float light[3] = {};
+      float shadowCap = 0;
+      float heightFactor = 0;  // V845
+      std::uint64_t rescuedRange = 0, rescuedShadow = 0;
     };
     thread_local TerrainScope t_terrainScope;
+    // A node's shadow is followed this far below its lowest point, in game units, so
+    // a ridge still reaches the valley floor beside it.
+    constexpr float kTerrainShadowMargin = 1000.0f;
 
     std::uint32_t __fastcall queryTerrain(const void* wrapper, const float* box, std::uint32_t mask) {
       const auto result = s_terrainQuery(wrapper, box, mask);
       auto& scope = t_terrainScope;
       if (scope.wrapper != wrapper || !scope.radiusSquared) return result;
-      if (!kenshi_terrain_culling::rescue(box, scope.position, scope.radiusSquared, mask, result)) return result;
       // Coverage is bounded by radius and the native loaded/LOD-selected tree,
       // not visit order or a rescue count that can truncate larger radii.
       // Never return 1: partially rescued parents must still distance-test children.
+      if (kenshi_terrain_culling::rescue(box, scope.position, scope.radiusSquared, mask, result)) {
+        ++scope.rescuedRange;
       return mask;
+      }
+      // V845: a node is shadow-checked only up to heightFactor x its own height, so
+      // flat ground far away is not swept; tall ridges still reach the full distance.
+      double shadowSquared = scope.shadowSquared;
+      if (scope.heightFactor > 0.0f) {
+        const double limit = double(scope.heightFactor) * (double(box[4]) - box[1]);
+        shadowSquared = std::isfinite(limit) && limit > 0.0 ? std::min(shadowSquared, limit * limit) : 0.0;
+      }
+      if (shadowSquared > scope.radiusSquared
+          && kenshi_terrain_culling::rescue(box, scope.position, shadowSquared, mask, result)) {
+        // Private copy of the AxisAlignedBox (min, max, extent, cached-corners
+        // pointer); the corners pointer is not ours to share. The native classifier
+        // tests it against the ORIGINAL pass planes and inherited mask.
+        alignas(16) std::uint8_t swept[48] = {};
+        std::memcpy(swept, box, 40);
+        std::memset(swept + 32, 0, 8);
+        float* bounds = reinterpret_cast<float*>(swept);
+        const float length = std::min(scope.shadowCap,
+          (box[4] - box[1] + kTerrainShadowMargin) / -scope.light[1]);
+        for (unsigned axis = 0; axis < 3; ++axis) {
+          const float offset = scope.light[axis] * length;
+          bounds[axis] = std::min(box[axis], box[axis] + offset);
+          bounds[axis + 3] = std::max(box[axis + 3], box[axis + 3] + offset);
+        }
+        if (s_terrainQuery(wrapper, bounds, mask) != 0) {
+          ++scope.rescuedShadow;
+          return mask;
+        }
+      }
+      return result;
     }
 
     void __fastcall selectTerrain(void* tree, const void* wrapper) {
@@ -40,9 +82,33 @@ namespace dxvk {
           && t_terrainScope.position[1] > 0) {
         t_terrainScope.wrapper = wrapper;
         t_terrainScope.radiusSquared = double(radius) * radius;
+        // V844: same sun and shadow distance as the object hook. Directions are
+        // origin-independent, so the world-space sun applies in wrapper space.
+        const float shadow = kenshi_culling::runtimeShadowDistance.load(std::memory_order_relaxed);
+        if (shadow > radius && kenshi_culling::runtimeLightValid.load(std::memory_order_relaxed)) {
+          for (unsigned axis = 0; axis < 3; ++axis)
+            t_terrainScope.light[axis] = kenshi_culling::runtimeLight[axis].load(std::memory_order_relaxed);
+          if (-t_terrainScope.light[1] >= kenshi_culling::kMinSunHeight) {
+            t_terrainScope.shadowSquared = double(shadow) * shadow;
+            t_terrainScope.shadowCap = shadow;
+            t_terrainScope.heightFactor = kenshi_culling::runtimeShadowHeightFactor.load(std::memory_order_relaxed);
+          }
+        }
       }
       struct Restore { TerrainScope previous; ~Restore() { t_terrainScope = previous; } } restore {previous};
       s_terrainSelect(tree, wrapper);
+      if (t_terrainScope.wrapper && kenshi_telemetry::enabled()) {
+        static thread_local std::uint64_t traversals = 0, range = 0, shadowed = 0;
+        range += t_terrainScope.rescuedRange;
+        shadowed += t_terrainScope.rescuedShadow;
+        if (++traversals % 600 == 0) {
+          KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiTerrainCulling V844] traversals=600 rescuedRange=", range,
+            " rescuedShadow=", shadowed, " radius=", radius,
+            " shadowDistance=", t_terrainScope.shadowCap, " heightFactor=", t_terrainScope.heightFactor,
+            " sunValid=", t_terrainScope.shadowSquared > 0 ? 1u : 0u));
+          range = shadowed = 0;
+        }
+      }
     }
 
     bool installTerrainCulling() {

@@ -2,13 +2,15 @@
 
 // Per-frame transport for Kenshi's local fog volumes. The usual bridge->renderer transport (an
 // RTX_OPTION written with setDeferred) cannot carry an array, so this is a small fixed-size store,
-// written by d3d11_rtx.cpp as the draws arrive and snapshotted by rtx_composite.cpp when it fills
-// CompositeArgs (both in d3d11.dll). Fixed size: no per-frame allocation, and the cap costs only
+// written by d3d11_rtx.cpp as draws arrive, captured before injection, and read by rtx_composite.cpp.
+// Each injection owns one immutable frame copy (both in d3d11.dll). The cap costs only
 // constant-buffer bytes - the shader loops to the live count.
 
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <memory>
+#include <cmath>
 
 namespace dxvk {
   namespace kenshi_fog {
@@ -16,7 +18,7 @@ namespace dxvk {
     // 32 volumes. Kenshi's block hulls are far larger than the 50000-unit view distance, so most of the
     // world's blocks pass the frustum cull at once (18 were measured publishable in one Swamp frame), and an
     // overflow drops whichever volumes the per-frame back-to-front sort puts last, so fog blinks with camera
-    // yaw. fogfeatures.dat holds exactly 26 publishable volumes (25 blocks + 1 sphere), so with duplicates
+    // yaw. fogfeatures.dat holds 26 blocks/spheres plus two cylinders (published since V815), so with duplicates
     // rejected real geometry cannot overflow 32; m_dropped reports a mod that does.
     // Cost: 160 constant-buffer bytes per volume (CompositeArgs 8288 -> 10848 of a 64 KiB uniform buffer);
     // per-pixel cost follows the live count.
@@ -45,6 +47,28 @@ namespace dxvk {
       float worldOffset[3] = {};
     };
 
+    // fog_beam_vs measures X at 0.4 and Y at 1.0 in the authored hull.
+    inline bool setCylinderGeometry(Volume& volume, const float* world) {
+      const float radius = 0.4f * std::sqrt(world[0] * world[0] + world[1] * world[1] + world[2] * world[2]);
+      const float height = std::sqrt(world[4] * world[4] + world[5] * world[5] + world[6] * world[6]);
+      if (!(radius > 0.0f && height > 0.0f) || !std::isfinite(radius) || !std::isfinite(height))
+        return false;
+      for (uint32_t i = 0; i < 3u; ++i) {
+        if (!std::isfinite(world[12 + i]))
+          return false;
+        volume.planes[0][i] = world[12 + i];
+        volume.planes[1][i] = world[4 + i] / height;
+      }
+      volume.planes[0][3] = radius;
+      volume.planes[1][3] = height;
+      return true;
+    }
+
+    struct Frame {
+      Volume volumes[kMaxFogVolumes] = {};
+      uint32_t count = 0u;
+    };
+
     class Store {
     public:
       static Store& get() {
@@ -55,17 +79,15 @@ namespace dxvk {
       // The clear is keyed on the frame id rather than an external begin-frame call:
       // D3D11Rtx::ResetCommandListState() runs several times per frame and would wipe the volumes between the
       // fog draws and the composite read.
-      void add(const Volume& volume, uint32_t frameId) {
+      // V815: use the app-thread Reflex frame, not the CS-thread present count.
+      void add(const Volume& volume, uint64_t frameId) {
         std::lock_guard<std::mutex> lock { m_lock };
         if (frameId != m_frameId) {
           m_frameId = frameId;
           m_count = 0u;
         }
-        // Reject a volume already published in this generation. The key (getCurrentFrameId(), advanced on the
-        // CS thread at present) does not change one-for-one with game frames: the app thread can run up to
-        // maxFrameLatency frames ahead, so two frames' fog draws can land in one generation, doubling every
-        // volume's alpha for a frame (pulsing fog) and burning slots. Moving the snapshot onto the app thread
-        // at the injection site would fix the key itself.
+        // Reject duplicate draws within this app frame. V815 captures on the app thread before injection;
+        // the old CS-present key allowed two app frames to overlap and double their fog.
         for (uint32_t i = 0; i < m_count; ++i) {
           if (sameVolume(m_volumes[i], volume)) {
             ++m_duplicates;
@@ -79,11 +101,29 @@ namespace dxvk {
         m_volumes[m_count++] = volume;
       }
 
+      // Capture on the producer before EmitCs. Keep the >4 KiB payload outside
+      // the command chunk, and publish it on the CS thread before injectRTX.
+      std::shared_ptr<const Frame> capture(uint64_t frameId) const {
+        auto frame = std::make_shared<Frame>();
+        std::lock_guard<std::mutex> lock { m_lock };
+        if (frameId == m_frameId) {
+          frame->count = m_count;
+          std::memcpy(frame->volumes, m_volumes, sizeof(Volume) * m_count);
+        }
+        return frame;
+      }
+
+      void publish(const std::shared_ptr<const Frame>& frame) {
+        std::lock_guard<std::mutex> lock { m_lock };
+        m_renderFrame = frame;
+      }
+
       uint32_t snapshot(Volume* out, uint32_t maxOut) const {
         std::lock_guard<std::mutex> lock { m_lock };
-        const uint32_t n = m_count < maxOut ? m_count : maxOut;
+        const uint32_t count = m_renderFrame ? m_renderFrame->count : 0u;
+        const uint32_t n = count < maxOut ? count : maxOut;
         if (out != nullptr && n > 0u) {
-          std::memcpy(out, m_volumes, sizeof(Volume) * n);
+          std::memcpy(out, m_renderFrame->volumes, sizeof(Volume) * n);
         }
         return n;
       }
@@ -127,7 +167,8 @@ namespace dxvk {
       mutable std::mutex m_lock;
       Volume m_volumes[kMaxFogVolumes] = {};
       uint32_t m_count = 0u;
-      uint32_t m_frameId = 0xffffffffu;
+      uint64_t m_frameId = ~uint64_t(0);
+      std::shared_ptr<const Frame> m_renderFrame;
       uint32_t m_dropped = 0u;
       uint32_t m_duplicates = 0u;
     };

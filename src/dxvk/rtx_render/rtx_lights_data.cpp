@@ -25,6 +25,7 @@
 #include "rtx_light_utils.h"
 #include "rtx_light_manager.h"
 #include "rtx_options.h"
+#include "rtx_kenshi_light_profiles.h"
 
 #include <remix/remix_c.h>
 
@@ -110,7 +111,9 @@ namespace dxvk {
       const auto radiusScale = std::max(m_yScale, m_zScale);
 
       // Note: Unlike light shaping the Cylinder light is based around the X axis for its directionality aspect, not the Z axis.
-      return RtLight(RtCylinderLight(m_position, m_Radius * radiusScale, m_xAxis, m_Length * m_xScale, calculateRadiance(), m_VolumetricRadianceScale));
+      // DX11_V849: m_cachedHash is set only by the D3D11 conversion (a Kenshi vertical tube); USD cylinders keep it empty and
+      // hash themselves as before.
+      return RtLight(RtCylinderLight(m_position, m_Radius * radiusScale, m_xAxis, m_Length * m_xScale, calculateRadiance(), m_VolumetricRadianceScale, m_cachedHash));
     }
     case LightType::Distant:
     {
@@ -447,6 +450,36 @@ namespace dxvk {
     output.m_cachedHash = XXH64(&output.m_cachedHash, sizeof(output.m_cachedHash), shapingHash);
 
     return output;
+  }
+
+  void LightData::applyKenshiProfile(const Dx11LightDesc& light, const kenshi_light_profiles::Profile& profile) {
+    if (m_lightType != Sphere)
+      return;
+
+    const Vector3 up = RtxOptions::zUp() ? Vector3(0.0f, 0.0f, 1.0f) : Vector3(0.0f, 1.0f, 0.0f);
+    m_position += up * profile.verticalOffset;
+
+    // calculateIntensity spreads the light's power over the emitter's surface, so a
+    // resized emitter keeps its brightness. Recompute rather than rescale.
+    if (profile.emitterRadius > 0.0f) {
+      m_Radius = profile.emitterRadius;
+      m_Intensity = LightUtils::calculateIntensity(light, m_Radius);
+    }
+    m_Intensity *= std::max(profile.brightness, 0.0f);
+
+    if (profile.verticalTube) {
+      // The same power from the tube's side, 2 pi r L, as from the sphere's surface,
+      // 4 pi r^2: a cylinder light's caps do not emit. A cylinder has no cone, so a
+      // spotlight made into a tube loses its shaping.
+      const float length = std::max(profile.tubeLength, 0.1f);
+      m_Intensity *= 2.0f * m_Radius / length;
+      m_Length = length;
+      m_xAxis = up;  // a cylinder's axis is its X axis
+      m_lightType = Cylinder;
+      // Its own identity, so the light manager never turns a sphere into a tube in place.
+      const uint32_t tube = static_cast<uint32_t>(RtLightType::Cylinder);
+      m_cachedHash = XXH64(&tube, sizeof(tube), m_cachedHash);
+    }
   }
 
   // When a light is being overridden in USD, we may not always get the light type.

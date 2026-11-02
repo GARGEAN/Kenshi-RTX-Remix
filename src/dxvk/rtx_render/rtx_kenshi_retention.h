@@ -1,12 +1,14 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 
 namespace dxvk::kenshi_retention {
-  constexpr uint32_t normalGraceFrames = 120;
-  constexpr uint32_t pressureGraceFrames = 30;
+  constexpr uint32_t normalGraceFrames = 30;
+  constexpr uint32_t pressureGraceFrames = 2;
+  constexpr double maxAbsentSeconds = 2.0;
   constexpr uint32_t normalReleaseLimit = 32;
   constexpr uint32_t pressureReleaseLimit = 64;
 
@@ -24,12 +26,27 @@ namespace dxvk::kenshi_retention {
     bool active = false;
     void update(uint64_t used, uint64_t budget) {
       if (!budget) { active = false; return; }
-      const uint64_t low = std::min<uint64_t>(uint64_t(1024) << 20, budget / 8);
+      const uint64_t low = std::min<uint64_t>(uint64_t(512) << 20, budget / 16);
       const uint64_t free = used < budget ? budget - used : 0;
       if (free < low) active = true;
-      else if (free >= low + low / 2) active = false;
+      else if (free >= low * 2) active = false;
     }
   };
+
+  // Time starts at the first observed missing frame. A new submission resets it.
+  // Contains no owning resource references; erased with its replacement owner.
+  struct Absence {
+    uint32_t lastSeen = ~0u;
+    std::chrono::steady_clock::time_point since{};
+    double observe(uint32_t seen, std::chrono::steady_clock::time_point now) {
+      if (lastSeen != seen) { lastSeen = seen; since = now; }
+      return std::chrono::duration<double>(now - since).count();
+    }
+  };
+
+  inline bool fartherFirst(double aDistance, uint32_t aUnseen, double bDistance, uint32_t bUnseen) {
+    return aDistance != bDistance ? aDistance > bDistance : aUnseen > bUnseen;
+  }
 
   // Nearest point of a conservative world AABB, not transform translation.
   // Works for vertices carrying placement, rotated/scaled boxes and origin rebases.
@@ -59,9 +76,15 @@ namespace dxvk::kenshi_retention {
     return std::isfinite(result) ? result : -1;
   }
 
-  inline bool eligible(double distanceSqr, float range, uint32_t frame, uint32_t lastSeen, bool pressure) {
+  inline bool eligible(double distanceSqr, float range, uint32_t frame, uint32_t lastSeen,
+                       bool pressure, double absentSeconds) {
     if (!std::isfinite(distanceSqr) || distanceSqr < 0 || !std::isfinite(range) || range < 0
-        || lastSeen > frame || distanceSqr <= double(range) * range) return false;
-    return frame - lastSeen >= (pressure ? pressureGraceFrames : normalGraceFrames);
+        || lastSeen > frame || !std::isfinite(absentSeconds) || absentSeconds < 0) return false;
+    const uint32_t unseen = frame - lastSeen;
+    if (unseen < pressureGraceFrames) return false;
+    if (pressure) return true;
+    // In-range anti-culling has no age/time expiry without memory pressure.
+    if (distanceSqr <= double(range) * range) return false;
+    return unseen >= normalGraceFrames || absentSeconds >= maxAbsentSeconds;
   }
 }

@@ -73,6 +73,12 @@ namespace dxvk {
 
     }
 
+    // V853: read-only diagnostic count; unlike AddRef/Release this cannot
+    // resurrect a public owner or alter the device lifetime while sampling.
+    uint32_t GetPublicRefCount() const {
+      return this->m_refCount.load(std::memory_order_relaxed);
+    }
+
     ULONG STDMETHODCALLTYPE AddRef() {
       uint32_t refCount = this->m_refCount++;
       if (unlikely(!refCount)) {

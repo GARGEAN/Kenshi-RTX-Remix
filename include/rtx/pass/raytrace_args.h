@@ -478,6 +478,29 @@ struct RaytraceArgs {
   float shadowTerminatorMaxArea;
   float shadowTerminatorMaxLength;
 
+  // V826: append-only scalar layout for the optional spatial biome lookup.
+  uint kenshiBiomeMapTextureIndex;
+  uint kenshiBiomeMapSamplerIndex;
+  float kenshiBiomeMapScaleX;
+  float kenshiBiomeMapScaleZ;
+  float kenshiBiomeMapCameraU;
+  float kenshiBiomeMapCameraV;
+  float kenshiBiomeMapMip;
+  uint kenshiBiomeSunEnabled;
+
+  // V829: append-only scalar layout. Kenshi's terrain `absorbance[2]`, read
+  // live off a terrain pixel shader (identical in every vanilla biome), in the
+  // shader's own order: layers 0..5 = base, slope, cliff, map.r, map.b, roads.
+  // Zero until a terrain draw has been seen, which reproduces V540's 1 - gloss.
+  float kenshiTerrainAbsorbance0;
+  float kenshiTerrainAbsorbance1;
+  float kenshiTerrainAbsorbance2;
+  float kenshiTerrainAbsorbance3;
+  float kenshiTerrainAbsorbance4;
+  float kenshiTerrainAbsorbance5;
+  float kenshiTerrainAbsorbance6;
+  float kenshiTerrainAbsorbance7;
+
   // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
   // NOTE: bool does not work in debug builds, use uint instead.
 };

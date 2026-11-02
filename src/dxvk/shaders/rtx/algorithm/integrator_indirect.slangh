@@ -28,6 +28,7 @@
 #include "rtx/utility/packing.slangh"
 #include "rtx/utility/debug_view_helpers.slangh"
 #include "rtx/utility/gbuffer_helpers.slangh"
+#include "rtx/utility/kenshi_biome.slangh"
 #include "rtx/concept/ray/ray.slangh"
 #include "rtx/pass/instance_definitions.slangh"
 #include "rtx/concept/surface/surface.slangh"
@@ -487,7 +488,7 @@ void integratePathVertex(
       // Kenshi's per-region ambient tint (ambientmap.png rgb), mirroring the game's
       // `envLight.diffuse *= ambientMult.rgb`. After the floor, so the night floor is tinted too, as in
       // raster.
-      skyRadiance *= float3(cb.kenshiAmbientTintR, cb.kenshiAmbientTintG, cb.kenshiAmbientTintB);
+      skyRadiance *= kenshiBiomeAmbient(pathState.origin);
     }
     
     emissiveRadiance += skyRadiance * radianceAttenuation;

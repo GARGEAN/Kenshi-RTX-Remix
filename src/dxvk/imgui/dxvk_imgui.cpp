@@ -1,3 +1,5 @@
+#include "../../util/util_kenshi_weather.h"
+#include "../../util/util_kenshi_exposure.h"
 #include "rtx/dx11/dx11_material_fog_state.h"
 /*
 * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
@@ -33,6 +35,7 @@
 #include <RobotoMonoRg.ttf.h>
 
 #include "imgui.h"
+#include "../rtx_render/rtx_plus_tonemap.h"
 #include "imgui_internal.h"
 #include "imgui_impl_dxvk.hpp"
 #include "imgui_impl_win32.h"
@@ -52,6 +55,8 @@
 #include "rtx_render/rtx_options.h"
 #include "rtx_render/rtx_kenshi_terrain_options.h"
 #include "rtx_render/rtx_kenshi_options.h"
+#include "rtx_render/rtx_kenshi_light_profiles.h"
+#include "rtx_render/rtx_light_manager.h"
 #include "rtx_render/rtx_terrain_baker.h"
 #include "rtx_render/rtx_neural_radiance_cache.h"
 #include "rtx_render/rtx_ray_reconstruction.h"
@@ -2885,8 +2890,16 @@ namespace dxvk {
         RemixGui::Checkbox("Project Telemetry", &KenshiOptions::kenshiTelemetryObject());
         RemixGui::SetTooltipToLastWidgetOnHover(
           "Enable development diagnostics and diagnostic capture controls.\n"
+          "Log files and Ctrl+Alt+O follow the value saved at launch: save it on and restart\n"
+          "to write logs to the game folder (up to ~190 MB per session).\n"
           "Leave off for normal gameplay. Errors and crash handling remain available.\n"
           "Detailed tools still require their individual controls.");
+#if DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT == 2
+        if (kenshi_telemetry::fileOutputEnabled() != KenshiOptions::kenshiTelemetry())
+          ImGui::TextDisabled("%s", kenshi_telemetry::fileOutputEnabled()
+            ? "Log files continue until restart."
+            : "Save Settings and restart for log files and Ctrl+Alt+O.");
+#endif
         ImGui::Indent();
 
         if (RemixGui::CollapsingHeader("Sun##Kenshi", collapsingHeaderFlags)) {
@@ -2914,6 +2927,18 @@ namespace dxvk {
             "sky diffuses sunlight. 0 = physical disc.\n"
             "Brightness-neutral by construction, so it will not fight auto-exposure,\n"
             "and it does not enlarge the visible sun disc.");
+          RemixGui::DragFloat("Overcast Sun Strength", &KenshiOptions::kenshiOvercastSunStrengthObject(),
+                              0.01f, 0.0f, 1.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Sunlight under full overcast, as a fraction of normal. 1 = unchanged.\n"
+            "Follows Kenshi's own cloud cover: clear weather is unaffected,\n"
+            "Deadlands' heavy rain is full overcast.");
+          RemixGui::DragFloat("Overcast Sun Softness (deg)", &KenshiOptions::kenshiOvercastSunSoftnessObject(),
+                              0.1f, 0.0f, 30.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Sun size under full overcast: softer shadows, broader and dimmer highlights.\n"
+            "0 = unchanged. Brightness-neutral.");
+          ImGui::Text("Current overcast: %.2f", kenshi_weather::overcast.load(std::memory_order_relaxed));
           ImGui::Unindent();
         }
 
@@ -2937,9 +2962,14 @@ namespace dxvk {
             "path-traced night sky does. This reinstates that floor.\n"
             "NOTE: reaches only surfaces that can see the sky; it will not light an\n"
             "enclosed interior.");
+          RemixGui::DragFloat("Overcast Sky Light", &KenshiOptions::kenshiOvercastSkyLightObject(),
+                              0.01f, 0.0f, 2.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Sky light under full overcast, as a multiple of Sky Light Brightness.\n"
+            "1 = unchanged. The visible sky is not affected.");
           RemixGui::Checkbox("Per-Region Ambient Map", &KenshiOptions::kenshiAmbientMapDriveObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
-            "Apply Kenshi's own ambientmap.png, so lighting varies between biomes as it\n"
+            "Sample Kenshi's ambientmap.png at each shaded location, as the game\n"
             "does in raster: its alpha scales the sun, its rgb tints the skylight.\n"
             "Measured range is narrow - 81.6% of the world shares one sun value - so the\n"
             "effect is real but subtle outside a few strongly coloured regions.");
@@ -2963,6 +2993,107 @@ namespace dxvk {
             "Let each light's own 'power' constant scale its brightness, so a dim lamp\n"
             "and a bright spotlight keep their relative strengths (measured 0.56 to 0.79).\n"
             "Turn off to give every light the same brightness for its radius.");
+
+          // DX11_V849_KENSHI_LIGHT_PROFILES. Edits write rtx.dx11.kenshiLightProfiles,
+          // saved by Save Settings like any other option.
+          if (RemixGui::CollapsingHeader("Light Types##Kenshi", collapsingHeaderClosedFlags)) {
+            ImGui::Indent();
+            namespace klp = kenshi_light_profiles;
+            static std::string s_selectedType;
+            const std::vector<klp::TypeInfo> types = klp::types();
+            const auto describe = [](const klp::TypeInfo& type) {
+              std::string text = type.label + (type.spot ? " (spot)" : " (point)");
+              if (type.seen)
+                text += str::format(" - ", type.visible, " visible");
+              else
+                text += " - not seen yet";
+              if (!type.profile.isDefault())
+                text += " *";
+              return text;
+            };
+
+            size_t selected = types.size();
+            for (size_t i = 0; i < types.size(); ++i)
+              if (types[i].key == s_selectedType) selected = i;
+            if (selected == types.size() && !types.empty()) {
+              selected = 0;
+              s_selectedType = types[0].key;
+            }
+
+            if (types.empty()) {
+              ImGui::TextWrapped("No Kenshi lights seen yet this session.");
+            } else {
+              const klp::TypeInfo& type = types[selected];
+              if (ImGui::BeginCombo("Type##KenshiLightType", describe(type).c_str())) {
+                for (size_t i = 0; i < types.size(); ++i) {
+                  if (ImGui::Selectable((describe(types[i]) + "##" + types[i].key).c_str(), i == selected))
+                    s_selectedType = types[i].key;
+                }
+                ImGui::EndCombo();
+              }
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "The game-data LIGHT record a light was made from. Records that are\n"
+                "identical in the light shader are one type, and one record can serve\n"
+                "several fixtures (indoor_lamp_light: ceiling lamp, gas lamp, ceiling fan).\n"
+                "* marks a changed type.");
+              if (type.seen) {
+                ImGui::Text("Radius %.0f-%.0f, power %.2f-%.2f", type.radiusMin, type.radiusMax,
+                            type.powerMin, type.powerMax);
+                RemixGui::SetTooltipToLastWidgetOnHover(
+                  "Kenshi's own radius and power for this type, as seen this session.");
+              }
+
+              klp::Profile profile = type.profile;
+              bool changed = false;
+              changed |= RemixGui::DragFloat("Brightness##KenshiLightType", &profile.brightness,
+                                             0.01f, 0.0f, 100.0f, "%.2f", sliderFlags);
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Multiplier for this type, on top of Local Light Brightness and the game's\n"
+                "own power, so dimming from a power shortage still comes through.");
+              float emitterRadius = profile.emitterRadius > 0.0f ? profile.emitterRadius
+                : LightManager::lightConversionSphereLightFixedRadius() * RtxOptions::sceneScale();
+              if (RemixGui::DragFloat("Emitter Size##KenshiLightType", &emitterRadius,
+                                      0.05f, 0.1f, 1000.0f, "%.2f", sliderFlags)) {
+                profile.emitterRadius = emitterRadius;
+                changed = true;
+              }
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Radius of the light's emitter in game units (tube thickness for a vertical\n"
+                "tube). Brightness stays the same; a larger emitter gives softer shadows.");
+              changed |= RemixGui::DragFloat("Vertical Offset##KenshiLightType", &profile.verticalOffset,
+                                             0.1f, -1000.0f, 1000.0f, "%.1f", sliderFlags);
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Moves this type's lights up (positive) or down (negative), in game units.\n"
+                "Only the path-traced light moves; Kenshi's own light is untouched.");
+              changed |= RemixGui::Checkbox("Vertical Tube##KenshiLightType", &profile.verticalTube);
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Make this type a tube standing upright instead of a sphere, with the same\n"
+                "total brightness. A tube has no cone, so a spotlight loses its shaping.");
+              if (profile.verticalTube) {
+                changed |= RemixGui::DragFloat("Tube Length##KenshiLightType", &profile.tubeLength,
+                                               0.1f, 0.1f, 1000.0f, "%.1f", sliderFlags);
+                RemixGui::SetTooltipToLastWidgetOnHover("Length of the tube in game units, centred on the light.");
+              }
+              if (changed)
+                klp::setProfile(type.key, profile);
+
+              if (ImGui::Button("Reset Type##KenshiLightType"))
+                klp::setProfile(type.key, klp::Profile {});
+              RemixGui::SetTooltipToLastWidgetOnHover("Return this type to the light as harvested.");
+
+              bool solo = klp::solo() == type.key;
+              if (RemixGui::Checkbox("Solo##KenshiLightType", &solo))
+                klp::setSolo(solo ? type.key : std::string());
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Show only this type's lights, to see which fixtures it covers.\n"
+                "Not saved: every launch starts with all lights.");
+
+              if (ImGui::Button("Reset Observed Ranges##KenshiLightType"))
+                klp::resetObserved();
+              ImGui::TextDisabled("Key: %s", type.key.c_str());
+            }
+            ImGui::Unindent();
+          }
           ImGui::Unindent();
         }
 
@@ -2988,6 +3119,17 @@ namespace dxvk {
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Thickness of the local biome fog volumes, on top of the density the\n"
             "game itself authored for each one. 1.0 is the game's own value.");
+          RemixGui::Checkbox("Physically Lit Biome Fog", &KenshiOptions::kenshiPhysicalFogVolumesObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Use Remix lighting and shadows inside Kenshi's fog shapes.\n"
+            "Requires Enable Volumetric Lighting. Blends to Kenshi's unlit fog\n"
+            "over the last 20% of the volumetric range and continues it beyond.");
+          RemixGui::DragFloat("Biome Fog Ambient", &KenshiOptions::kenshiFogVolumeAmbientObject(),
+                              0.0001f, 0.0f, FLT_MAX, "%.4f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Ambient fill inside Physically Lit Biome Fog, using each volume's colour.\n"
+            "Keeps dense fog visible in shadow and at night. Default 0.0012; 0 disables.\n"
+            "Does not illuminate objects or affect other volumetrics.");
           RemixGui::DragFloat("Sky Tint Strength", &KenshiOptions::kenshiFogSkyBlendObject(),
                               0.01f, 0.0f, 1.0f, "%.2f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
@@ -3028,6 +3170,8 @@ namespace dxvk {
             "Kenshi raises gloss toward 0.5 and darkens albedo by up to 20% as its weather wetness\n"
             "rises and near its water level - terrain, objects and characters alike. 1 reproduces\n"
             "the game's own strength.\n"
+            "\n"
+            "Gloss is only ever raised here: an already glossy surface keeps its shine in the rain.\n"
             "\n"
             "This is WEATHER state: in clear weather away from water the game's own wetness is zero\n"
             "and no value here will show anything.");
@@ -3108,6 +3252,16 @@ namespace dxvk {
             "to raster's LDR forward target but enters PT as HDR emission, so a unit\n"
             "value is far too strong after tone mapping. 0.05 is the raster-matched\n"
             "default; 0 hides rain. Does not affect dust, smoke or haze.");
+          RemixGui::DragFloat("Rain Exposure Influence", &KenshiOptions::kenshiRainExposureInfluenceObject(),
+                              0.01f, 0.0f, 1.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "How much Remix's auto-exposure affects rain. 1 = full effect (rain\n"
+            "brightens and dims with the scene's exposure). 0 = none: rain keeps its\n"
+            "clear-daylight on-screen brightness everywhere, like raster rain.\n"
+            "Applies to light and swamp rain too.");
+          ImGui::Text("Current auto-exposure: %.1f (neutral at %.0f)",
+                      kenshi_exposure::autoExposure.load(std::memory_order_relaxed),
+                      kenshi_exposure::kRainReferenceExposure);
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Send Kenshi's dust, haze and effect billboards down Remix's unordered\n"
             "transparency path instead of committing them as solid surfaces.\n"
@@ -3399,6 +3553,52 @@ namespace dxvk {
             "Game units from the camera to the nearest point of each feature's bounding box.\n"
             "Independent of buildings and ground tiles. Changes live.\n"
             "Larger values retain more geometry and can noticeably increase CPU, GPU and memory cost.");
+          // V841: forest pages on their own range.
+          RemixGui::DragFloat("Vegetation Radius", &KenshiOptions::kenshiVegetationAntiCullingRadiusObject(),
+                              50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Forest pages: batched trees and bushes, static or wind-animated.\n"
+            "Separate from rocks and cliffs. 0 leaves them to native culling.");
+          // V840: universal, character and grass ranges, and the sun-shadow check.
+          RemixGui::Checkbox("Universal Anti-Culling", &KenshiOptions::kenshiUniversalAntiCullingObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Keep every other nearby off-screen object for shadows and lighting:\n"
+            "furniture, doors, interiors, lamps, items, characters and grass.\n"
+            "Changes live. Off restores native culling for them.");
+          RemixGui::DragFloat("Universal Radius", &KenshiOptions::kenshiUniversalAntiCullingRadiusObject(),
+                              50.0f, 100.0f, 10000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Game units from the camera to the nearest point of each object's bounding box.\n"
+            "Remix also stops keeping undrawn objects beyond this range.");
+          RemixGui::DragFloat("Character Radius", &KenshiOptions::kenshiCharacterAntiCullingRadiusObject(),
+                              50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Bodies, heads, clothing, armour and weapons. Skinned characters are expensive.\n"
+            "0 leaves characters to native culling.");
+          RemixGui::DragFloat("Grass Radius", &KenshiOptions::kenshiGrassAntiCullingRadiusObject(),
+                              50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Grass pages. 0 leaves grass to native culling.");
+          RemixGui::Checkbox("Shadow Anti-Culling", &KenshiOptions::kenshiShadowAntiCullingObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Beyond each range, also keep off-screen objects whose sun shadow can fall on screen.\n"
+            "Inactive at night and with the sun near the horizon. Grass excluded. Changes live.");
+          RemixGui::DragFloat("Shadow Distance", &KenshiOptions::kenshiShadowAntiCullingDistanceObject(),
+                              100.0f, 0.0f, 30000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Farthest distance for the shadow check, in game units from the camera.\n"
+            "Larger values keep longer evening shadows and cost more memory.");
+          RemixGui::DragFloat("Shadow Height Factor", &KenshiOptions::kenshiShadowHeightFactorObject(),
+                              1.0f, 0.0f, 1000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Shadow-check an object only up to this many times its own height.\n"
+            "Tall cliffs, ridges and buildings reach far; small objects and flat ground do not.\n"
+            "Characters, grass, furniture, interiors, lamps and items are never shadow-checked. 0 = no limit.");
+          RemixGui::Checkbox("Light Anti-Culling", &KenshiOptions::kenshiLightAntiCullingObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Keep local lights the game culls off-screen while their light still reaches the screen.\n"
+            "Lights the game switches off are still removed. Lamp-sized, unmoved lights only;\n"
+            "lightning and moving spotlights keep their normal lifetime. Changes live.");
           RemixGui::Checkbox("Terrain Anti-Culling", &KenshiTerrainOptions::antiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Keep nearby off-screen terrain available for shadows and lighting.\n"
@@ -3444,6 +3644,48 @@ namespace dxvk {
             "Ctrl+click to type a radius. Minimum 100; no fixed upper limit.\n"
             "Changes live. Larger values retain more terrain and cost more performance.\n"
             "Native terrain LOD and loading remain unchanged.");
+          ImGui::Unindent();
+        }
+
+        if (RemixGui::CollapsingHeader("Capture CPU##Kenshi", collapsingHeaderClosedFlags)) {
+          ImGui::Indent();
+          ImGui::TextWrapped("V857/V858 capture-layer CPU reductions. Each switch changes live; off restores the earlier behaviour.");
+          RemixGui::Checkbox("Reuse Prepared Meshes", &KenshiOptions::kenshiCpuPreparedMeshesObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Reuse the prepared result of an unchanged rigid mesh draw, as terrain\n"
+            "already does. Only the transforms come from the current draw.");
+          RemixGui::Checkbox("Classify Shaders Once", &KenshiOptions::kenshiCpuShaderClassificationObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Run the sun, fog and light detectors only for shaders that declare their\n"
+            "constants, and reject non-triangle draws before them.");
+          RemixGui::Checkbox("Reuse Frame Camera", &KenshiOptions::kenshiCpuFrameCameraReuseObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Give a draw the frame's established camera when its own matrices already\n"
+            "match it, instead of rebuilding view and projection from the draw.");
+          RemixGui::Checkbox("Lean Enqueue", &KenshiOptions::kenshiCpuLeanEnqueueObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Move each prepared draw to the render thread instead of copying it, and\n"
+            "batch commands in 16 KiB chunks instead of 4 KiB.");
+          RemixGui::Checkbox("Early Offscreen Reject", &KenshiOptions::kenshiCpuEarlyOffscreenRejectObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Drop shadow-map, reflection and cubemap draws before any capture work.\n"
+            "They never reach the RT scene.");
+          RemixGui::Checkbox("Camera Before Discovery", &KenshiOptions::kenshiCpuCameraBeforeDiscoveryObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Prove a draw's camera from its own matrices before the generic projection\n"
+            "search, and remember the result for that draw's shape.");
+          RemixGui::Checkbox("Inline Hash Jobs", &KenshiOptions::kenshiCpuInlineHashesObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Compute geometry hashes that need no buffer reads on the render thread\n"
+            "instead of handing a trivial job to a worker.");
+          RemixGui::Checkbox("Fast Cache Keys", &KenshiOptions::kenshiCpuFastKeysObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Build terrain and material cache keys from per-shader layouts in reused\n"
+            "buffers. The keys themselves are unchanged.");
+          RemixGui::Checkbox("Interior Slot Cache", &KenshiOptions::kenshiCpuInteriorSlotCacheObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Find a shader's interior clip texture slot once instead of searching its\n"
+            "texture names on every draw.");
           ImGui::Unindent();
         }
 
@@ -4725,13 +4967,15 @@ namespace dxvk {
         RemixGui::SliderInt("User Brightness", &RtxOptions::userBrightnessObject(), 0, 100, "%d");
         RemixGui::DragFloat("User Brightness EV Range", &RtxOptions::userBrightnessEVRangeObject(), 0.5f, 0.f, 10.f, "%.1f");
         RemixGui::Separator();
-        RemixGui::Combo("Tonemapping Mode", &RtxOptions::tonemappingModeObject(), "Global\0Local\0");
+        RemixGui::Combo("Tonemapping Mode", &RtxOptions::tonemappingModeObject(), "Global\0Local\0Remix Plus\0");
         if (RtxOptions::tonemappingMode() == TonemappingMode::Global) {
           common->metaToneMapping().showImguiSettings();
+        } else if (RtxOptions::tonemappingMode() == TonemappingMode::Plus) {
+          showPlusToneMappingSettings();
         } else {
           common->metaLocalToneMapping().showImguiSettings();
         }
-        if (RtxOptions::showLegacyACESOption()) {
+        if (RtxOptions::tonemappingMode() != TonemappingMode::Plus && RtxOptions::showLegacyACESOption()) {
           RemixGui::Separator();
           RemixGui::Checkbox("Use Legacy ACES", &RtxOptions::useLegacyACESObject());
           if (!RtxOptions::useLegacyACES()) {

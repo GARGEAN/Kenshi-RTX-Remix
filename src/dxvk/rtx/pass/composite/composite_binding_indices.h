@@ -60,6 +60,7 @@
 #define COMPOSITE_BLUE_NOISE_TEXTURE                                24
 #define COMPOSITE_VALUE_NOISE_SAMPLER                               25
 #define COMPOSITE_SKY_LIGHT_TEXTURE                                 26
+#define COMPOSITE_PRIMARY_SKY_RADIANCE_INPUT                         27
 
 // Inputs/Outputs
                                            

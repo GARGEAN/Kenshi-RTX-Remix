@@ -33,7 +33,7 @@ namespace dxvk {
       std::error_code fileError;
       const std::filesystem::path path = pipelineCacheFilePath();
       const uintmax_t fileSize = std::filesystem::file_size(path, fileError);
-      if (!fileError && fileSize > 32u && fileSize <= (512ull << 20)) {
+      if (!fileError && fileSize > 32u && fileSize <= (2048ull << 20)) {
         initialData.resize(static_cast<size_t>(fileSize));
         std::ifstream input(path, std::ios::in | std::ios::binary);
         input.read(initialData.data(),

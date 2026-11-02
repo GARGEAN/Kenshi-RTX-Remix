@@ -55,6 +55,11 @@ struct Dx11LightDesc {
   // sqrt(power * kenshiLightIntensityScale) folded in and runs ~3-4x larger. Zero for non-Kenshi lights.
   float KenshiCullRadius = 0.0f;
 
+  // DX11_V849_KENSHI_LIGHT_PROFILES. Kenshi's own `power` for the same harvest,
+  // carried only so the Light Types panel can show the range each type is seen
+  // at. Brightness already reaches Remix through Range; rendering never reads it.
+  float KenshiPower = 0.0f;
+
   bool Enabled       = true;
 };
 

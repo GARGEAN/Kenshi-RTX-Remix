@@ -415,6 +415,16 @@ namespace dxvk {
       return future;
     }
 
+    // V859: runs a task on the producer thread in a task slot of its own, for work too small to hand to a worker.
+    // Its future is consumed exactly as a scheduled task's, with no queue push and no worker notification.
+    template <typename F, typename R = std::invoke_result_t<std::decay_t<F>>>
+    Future<R> RunInline(F&& f) {
+      const TaskId taskId = m_taskId++ & (m_taskCount - 1);
+      Future<R> future = m_tasks[taskId].capture<F, R>(std::forward<F>(f));
+      m_tasks[taskId]();
+      return future;
+    }
+
   private:
     void processWork(const uint32_t workerId) {
       uint32_t emptyScans = 0;

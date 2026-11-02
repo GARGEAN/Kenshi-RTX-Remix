@@ -63,8 +63,15 @@ void integrateVolumetricNEE(
   const VolumeArgs volumeArgs, const float timeMS,
   const uint2 pixelCoordinate, float2 screenUV, bool primaryMiss,
   float3 startPosition, const float hitDistance, const float3 viewDir,
-  inout float3 preintegratedRadiance, inout float3 accumulatedTransmittance)
+  inout float3 preintegratedRadiance, inout float3 accumulatedTransmittance
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+  , out float kenshiTransmittance
+#endif
+  )
 {
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+  kenshiTransmittance = 1.0f;
+#endif
   // Check if the global volumetrics are enabled
   // Note: This ensures inscattering is not read and light is not attenuated by the global volumetric medium when
   // it's not desired.
@@ -122,6 +129,11 @@ void integrateVolumetricNEE(
   // Ensure we only integrate until the end of the volume
   // TODO: Could intersect ray with atmosphere plane for performance
   volumetricMaxPathDistance = clamp(volumetricMaxPathDistance, 0, volumeArgs.froxelMaxDistance);
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+  // A distant hit must reach the handoff boundary despite the surface depth bias.
+  if (cb.kenshiPhysicalFogVolumes != 0u && hitDistance >= volumeArgs.froxelMaxDistance)
+    volumetricMaxPathDistance = volumeArgs.froxelMaxDistance;
+#endif
   const float3 targetPosition = viewDir * volumetricMaxPathDistance + startPosition;
   
   // Setup some constants we'll use throughout integration
@@ -132,6 +144,15 @@ void integrateVolumetricNEE(
 
   float3 previousTranslatedWorldPosition = startPositionTranslated;
 
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+  // Per-ray state: the nonlinear Kenshi response must accumulate per volume,
+  // rather than restart at every march step or curve the sum of overlaps.
+  float kenshiFogThickness[KENSHI_FOG_MAX_VOLUMES];
+  if (cb.kenshiPhysicalFogVolumes != 0u)
+    for (uint vi = 0; vi < cb.kenshiFogVolumeCount; ++vi)
+      kenshiFogThickness[vi] = 0.0f;
+#endif
+
   // Perform the integration
   for (uint z = 0; z < numSteps; z++)
   {
@@ -141,7 +162,12 @@ void integrateVolumetricNEE(
     // currently the step count is a fraction of the number of froxels for performance reasons).
     // Additionally, z+1 and numSteps+1 used here to find the position of the first step away from the origin.
     const float t = (float(z + 1) + getNextSampleBlueNoise(randomState)) / float(numSteps + 1);
-    const float nonlinearT = pow(t, volumeArgs.froxelDepthSliceDistributionExponent);
+    float nonlinearT = pow(t, volumeArgs.froxelDepthSliceDistributionExponent);
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+    // Cover the final segment too when integrating a bounded Kenshi medium.
+    if (cb.kenshiPhysicalFogVolumes != 0u && z + 1u == numSteps)
+      nonlinearT = 1.0f;
+#endif
     const vec3 currentTranslatedWorldPosition = startPositionTranslated + targetVector * nonlinearT;
     const float currentFroxelDistance = length(currentTranslatedWorldPosition);
 
@@ -193,14 +219,54 @@ void integrateVolumetricNEE(
     const float3 inScattering = accumulatedRadianceSample + volumeArgs.multiScatteringEstimate;
     const float3 outScattering = volumeArgs.scatteringCoefficient * density;
   
-    preintegratedRadiance += inScattering * outScattering * accumulatedTransmittance * stepSize ;
-    accumulatedTransmittance *= calcVolumetricAttenuation(volumeArgs, camera, false, stepSize, previousTranslatedWorldPosition, viewDir, density);
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+    if (cb.kenshiPhysicalFogVolumes != 0u)
+    {
+      float localExtinction;
+      float3 localScattering, unlitSource;
+      sampleKenshiFogMedium(
+        translatedWorldToWorld(camera, previousTranslatedWorldPosition),
+        translatedWorldToWorld(camera, currentTranslatedWorldPosition),
+        length(previousTranslatedWorldPosition - startPositionTranslated), volumeArgs.froxelMaxDistance,
+        kenshiFogThickness, localExtinction, localScattering, unlitSource);
+      const float3 baseTransmittance = calcVolumetricAttenuation(
+        volumeArgs, camera, false, stepSize, previousTranslatedWorldPosition, viewDir, density);
+      const float3 opticalDepth = -log(max(baseTransmittance, float3(1e-30f))) + localExtinction * stepSize;
+      const float3 segmentTransmittance = exp(-opticalDepth);
+      const float3 integral = lerp(float3(1.0f) - opticalDepth * 0.5f,
+        (float3(1.0f) - segmentTransmittance) / max(opticalDepth, float3(1e-6f)),
+        float3(opticalDepth >= 1e-4f));
+      // Ambient fill belongs only to biome scattering; use the same attenuation integral.
+      const float3 scatteringSource = max(inScattering, float3(0.0f)) * (outScattering + localScattering)
+        + cb.kenshiFogVolumeAmbient * localScattering + unlitSource;
+      preintegratedRadiance += scatteringSource
+        * accumulatedTransmittance * stepSize * integral;
+      kenshiTransmittance *= exp(-localExtinction * stepSize);
+      accumulatedTransmittance *= segmentTransmittance;
+    }
+    else
+#endif
+    {
+      preintegratedRadiance += inScattering * outScattering * accumulatedTransmittance * stepSize;
+      accumulatedTransmittance *= calcVolumetricAttenuation(volumeArgs, camera, false, stepSize, previousTranslatedWorldPosition, viewDir, density);
+    }
 
     // Set the previous world position
 
     previousTranslatedWorldPosition = currentTranslatedWorldPosition;
   }
   
+#ifdef KENSHI_PHYSICAL_FOG_VOLUMES
+  if (cb.kenshiPhysicalFogVolumes != 0u)
+  {
+    const float fogDistance = primaryMiss ? cb.kenshiFogFarClip : hitDistance;
+    if (fogDistance > volumeArgs.froxelMaxDistance)
+      integrateKenshiFogUnlitTail(startPosition + viewDir * volumeArgs.froxelMaxDistance,
+        startPosition + viewDir * fogDistance, kenshiFogThickness,
+        preintegratedRadiance, accumulatedTransmittance, kenshiTransmittance);
+  }
+#endif
+
   // Since volumetrics are only calculated for a fraction of the frustum volume, we need to calculate the remaining attenuation assuming homogonous media
   // starting at the last translated world position the integration steps ended on (previousTranslatedWorldPosition).
   // This handles both the large hit distance case, and the miss case which do require separate solutions.

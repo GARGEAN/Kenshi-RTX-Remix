@@ -24,3 +24,18 @@
 #include "rtx/pass/local_tonemap/local_tonemapping.h"
 #include "rtx/utility/common.slangh"
 #include "rtx/utility/color.slangh"
+#include "rtx/pass/tonemap/plus/lottes.slangh"
+
+// Kenshi: hue-preserving Lottes final curve, the same operator Remix Plus runs.
+vec3 localLottesFinish(vec3 color, FinalCombineArgs args)
+{
+  const vec4 p = args.lottesParams;
+  vec3 result = lottesToneMapping(max(color * args.lottesExposure, vec3(0.0)), p.x, p.y, p.z, p.w, args.lottesMidOut);
+  if (args.lottesColorGrading != 0)
+  {
+    result *= args.lottesColorBalance;
+    result = saturate(args.lottesContrast * (result - 0.18f) + 0.18f);
+    result = lerp(vec3(calcBt709Luminance(result)), result, args.lottesSaturation);
+  }
+  return saturate(result);
+}

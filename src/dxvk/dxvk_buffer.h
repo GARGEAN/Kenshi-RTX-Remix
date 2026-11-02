@@ -279,6 +279,11 @@ namespace dxvk {
       return m_physSlice;
     }
 
+    // V852: the owning D3D11 resource is gone; memory still alive is held elsewhere.
+    void markOwnerReleased() {
+      m_tracker.markOwnerReleased();
+    }
+
     /**
      * \brief Retrieves sub slice handle
      * 
@@ -387,12 +392,14 @@ namespace dxvk {
           for (uint32_t i = 0; i < m_physSliceCount; i++)
             pushSlice(handle, i);
 
+          // NV-DXVK start: Implement memory profiler
+          // V852: accumulate the real backing size (was 256 * slice count).
+          m_trackedBytes += handle.memory.length();
+          m_tracker.updateSize(m_trackedBytes);
+          // NV-DXVK end
+
           m_buffers.push_back(std::move(handle));
           m_physSliceCount = std::min(m_physSliceCount * 2, m_physSliceMaxCount);
-
-          // NV-DXVK start: Implement memory profiler
-          m_tracker.updateSize(256 * m_physSliceCount); // 256 is the byte size of a slice according to DxvkBuffer
-          // NV-DXVK end
         } else {
           for (uint32_t i = 1; i < m_physSliceCount; i++)
             pushSlice(m_buffer, i);
@@ -477,6 +484,7 @@ namespace dxvk {
 
     DxvkMemoryStats::Category m_category;
     GpuMemoryTracker m_tracker;
+    VkDeviceSize m_trackedBytes = 0;
     // DX11_V319_FAULT_ADDRESS_NAMING: GpuMemoryTracker only keeps the name when
     // rtx.profiler.memory.enable is set, which is exactly the gap that left a
     // faulting address unattributable. Keep an independent copy so a GPU fault

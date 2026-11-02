@@ -101,12 +101,23 @@ struct FinalCombineArgs
   uint finalizeWithACES;
   uint performSRGBConversion;
   uint enableAutoExposure;
-  uint pad0;
+  uint finalCurve; // Kenshi: 0 = ACES, 1 = Lottes
 
   uint ditherMode;
   uint frameIndex;
   uint useLegacyACES;
-  uint pad2;
+  uint lottesColorGrading;
+
+  // Kenshi Lottes final curve: hdrMax, contrast, shoulder, midIn.
+  vec4 lottesParams;
+
+  vec3 lottesColorBalance;
+  float lottesMidOut;
+
+  float lottesExposure;
+  float lottesContrast;
+  float lottesSaturation;
+  uint pad0;
 };
 
 

@@ -149,6 +149,7 @@ void geometryResolverOutputMiss<
   if (PRIMARY_SURFACE)
   {
     PrimaryHitDistance[pixelCoordinate] = missHitDistance;
+    PrimarySkyRadiance[pixelCoordinate] = vec4(0);
     PrimaryScreenSpaceMotionVector[pixelCoordinate] = calcMotionVectorForRayMiss(pixelCoordinate);
     PrimarySurfaceFlags[pixelCoordinate] = 0;
     PrimaryDisocclusionThresholdMix[pixelCoordinate] = 0;
@@ -1932,6 +1933,11 @@ void geometryResolverVertex(
     PrimaryAttenuation[geometryResolverState.pixelCoordinate] = colorToR11G11B10(geometryResolverState.attenuation);
     geometryResolverOutputMiss<true, true>(geometryResolverState.pixelCoordinate);
 
+    // Preserve the sky's share of SharedRadiance for local fog compositing.
+    // This uses the actual dome/atmosphere/probe result and existing throughput.
+    PrimarySkyRadiance[geometryResolverState.pixelCoordinate] =
+      vec4(skyRadiance * vec3(geometryResolverState.attenuation), 0);
+
     SharedRadianceRG[geometryResolverState.pixelCoordinate] = geometryResolverState.radiance.rg;
     SharedRadianceB[geometryResolverState.pixelCoordinate] = geometryResolverState.radiance.b;
     if (GBUFFER_FEATURE_DLSSRR && cb.enableDLSSRR)
@@ -2991,12 +2997,11 @@ void geometryResolverInteriorClip(Ray ray, uint flags, inout GeometryResolverSta
       RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(candidateInfo, query);
       RayInteraction candidateInteraction = rayInteractionCreate(queryRay, candidateInfo);
       Surface candidateSurface = surfaces[uint(candidateInteraction.surfaceIndex)];
-      if (candidateSurface.isClipPlaneEnabled)
-      {
-        SurfaceInteraction interaction = surfaceInteractionCreate<SurfaceIgnoreTangents>(candidateSurface, candidateInteraction, queryRay);
-        if (isSurfaceClipped(candidateSurface, interaction))
+      // The cull reads only the hit position, which the candidate's distance along the ray gives directly, so no
+      // surface interaction is built per candidate.
+      if (candidateSurface.isClipPlaneEnabled
+       && isSurfaceClippedAt(candidateSurface, queryRay.origin + queryRay.direction * candidateInfo.hitDistance))
           continue;
-      }
       // Unordered candidate enumeration: commit, but keep looking for nearer
       // hits. Material opacity is still evaluated by geometryResolverVertex.
       query.CommitNonOpaqueTriangleHit();

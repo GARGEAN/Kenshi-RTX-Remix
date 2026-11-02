@@ -23,6 +23,7 @@
 #include "rtx_composite.h"
 #include "rtx_kenshi_options.h"
 #include "rtx_kenshi_fog_volumes.h"
+#include "../../util/util_color.h"
 #include "dxvk_device.h"
 #include "rtx/pass/composite/composite_binding_indices.h"
 #include "rtx/pass/composite/composite_args.h"
@@ -97,6 +98,7 @@ namespace dxvk {
         RW_TEXTURE2D_READONLY(COMPOSITE_SHARED_FLAGS_INPUT)
         TEXTURE2D(COMPOSITE_SHARED_RADIANCE_RG_INPUT)
         TEXTURE2D(COMPOSITE_SHARED_RADIANCE_B_INPUT)
+        TEXTURE2D(COMPOSITE_PRIMARY_SKY_RADIANCE_INPUT)
         RW_TEXTURE2D_READONLY(COMPOSITE_PRIMARY_ATTENUATION_INPUT)
         TEXTURE2D(COMPOSITE_PRIMARY_SPECULAR_ALBEDO_INPUT)
         TEXTURE2D(COMPOSITE_PRIMARY_LINEAR_VIEW_Z_INPUT)
@@ -313,6 +315,7 @@ namespace dxvk {
     ctx->bindResourceView(COMPOSITE_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
     ctx->bindResourceView(COMPOSITE_SHARED_RADIANCE_RG_INPUT, rtOutput.m_sharedRadianceRG.view, nullptr);
     ctx->bindResourceView(COMPOSITE_SHARED_RADIANCE_B_INPUT, rtOutput.m_sharedRadianceB.view, nullptr);
+    ctx->bindResourceView(COMPOSITE_PRIMARY_SKY_RADIANCE_INPUT, rtOutput.m_primarySkyRadiance.view, nullptr);
     
     ctx->bindResourceView(COMPOSITE_PRIMARY_ATTENUATION_INPUT, rtOutput.m_primaryAttenuation.view, nullptr);
     
@@ -477,6 +480,10 @@ namespace dxvk {
 
         compositeArgs.kenshiFogVolumeCount =
           KenshiOptions::kenshiFogVolumes() ? volumeCount : 0u;
+        compositeArgs.kenshiPhysicalFogVolumes =
+          KenshiOptions::kenshiPhysicalFogVolumes() && compositeArgs.kenshiFogVolumeCount > 0u
+          && rtOutput.m_raytraceArgs.volumeArgs.enable ? 1u : 0u;
+        compositeArgs.kenshiFogVolumeAmbient = std::max(0.0f, KenshiOptions::kenshiFogVolumeAmbient());
 
         for (uint32_t vi = 0; vi < volumeCount; ++vi) {
           const kenshi_fog::Volume& v = volumes[vi];
@@ -486,9 +493,14 @@ namespace dxvk {
           }
           // Same display-referred correction the distance fog gets - these
           // colours are composited over a finished image by the game too.
+          Vector3 volumeColour(v.colour[0], v.colour[1], v.colour[2]);
+          // Physical mode needs both scattering albedo and the original unlit
+          // colour at distance. Keep raw RGB; convert to albedo in the shader.
+          if (!compositeArgs.kenshiPhysicalFogVolumes) {
+            volumeColour *= kenshiFogScale;
+          }
           compositeArgs.kenshiFogVolumeColour[vi] =
-            { v.colour[0] * kenshiFogScale, v.colour[1] * kenshiFogScale,
-              v.colour[2] * kenshiFogScale, v.colour[3] };
+            { volumeColour.x, volumeColour.y, volumeColour.z, v.colour[3] };
           compositeArgs.kenshiFogVolumeParams0[vi] =
             { v.density * KenshiOptions::kenshiFogVolumeDensityScale(),
               v.edgeBlur, float(v.type), v.sunLight };

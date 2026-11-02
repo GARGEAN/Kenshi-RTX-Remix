@@ -239,7 +239,7 @@ namespace dxvk {
 
     VkOpacityMicromapFormatEXT ommFormat = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;         // 4B
     uint32_t numTriangles = 0;
-    uint32_t pad32[2] = {};
+    uint64_t opacityTextureIdentity = 0;
   };
 
   // Static validation to detect any changes that require OmmHashData alignment re-check
@@ -255,7 +255,8 @@ namespace dxvk {
     uint32_t numTriangles = UINT32_MAX;
     VkOpacityMicromapFormatEXT ommFormat = VK_OPACITY_MICROMAP_FORMAT_MAX_ENUM_EXT;
 
-    OmmRequest(const RtInstance& _instance, const InstanceManager& instanceManager, uint32_t _quadSliceIndex = kInvalidIndex);
+    OmmRequest(const RtInstance& _instance, const InstanceManager& instanceManager,
+               const std::vector<TextureRef>& textures, uint32_t _quadSliceIndex = kInvalidIndex);
     OmmRequest(OmmRequest&&) = default;
     OmmRequest(const OmmRequest&) = default;
 

@@ -40,6 +40,7 @@ namespace dxvk {
     RTX_OPTION_ARGS("rtx.dx11", bool, kenshiTelemetry, false,
       "Enable Kenshi project diagnostics and diagnostic capture controls.\n"
       "Off disables collection as well as diagnostic output. Errors and crash handling remain available.\n"
+      "The value at launch also decides diagnostic log files and Ctrl+Alt+O until restart.\n"
       "Leave off for normal gameplay. Detailed tools still require their individual controls.",
       args.onChangeCallback = &telemetryChanged);
 
@@ -64,6 +65,48 @@ namespace dxvk {
       "Independent of buildings and ground tiles. Changes live. Supported range: 100 to 10000.\n"
       "Larger values retain more geometry and can noticeably increase CPU, GPU and memory cost.");
 
+    // V841: forest pages (rigid and wind-animated PagedGeometry batches) on their
+    // own, shorter range; rocks and cliffs keep the Terrain Features range.
+    RTX_OPTION("rtx.dx11", float, kenshiVegetationAntiCullingRadius, 2000.0f,
+      "Vegetation range for forest pages (batched trees and bushes, static or wind-animated), in game units.\n"
+      "Separate from rocks and cliffs; beyond it the shadow check still keeps trees whose shadow reaches the screen.\n"
+      "Changes live. 0 leaves forest pages to native culling. Supported range: 0 to 10000.");
+
+    // V840: everything else the game culls - furniture, doors, interiors, lamps,
+    // items - plus characters and grass with their own ranges.
+    RTX_OPTION("rtx.dx11", bool, kenshiUniversalAntiCulling, true,
+      "Keep every other nearby off-screen object available for shadows and lighting:\n"
+      "furniture, doors, building interiors, lamps, items, characters and grass.\n"
+      "Changes live. Off restores native culling for them. Remix stops keeping\n"
+      "undrawn objects beyond the Universal Radius while this is on.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiUniversalAntiCullingRadius, 2000.0f,
+      "Universal range in game units from the camera to the nearest point of each object's bounding box.\n"
+      "Changes live. Supported range: 100 to 10000.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiCharacterAntiCullingRadius, 1500.0f,
+      "Character range (bodies, heads, clothing, armour, weapons). Skinned characters are expensive.\n"
+      "Changes live. 0 leaves characters to native culling. Supported range: 0 to 10000.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiGrassAntiCullingRadius, 800.0f,
+      "Grass range. Grass pages are large and their shadows short.\n"
+      "Changes live. 0 leaves grass to native culling. Supported range: 0 to 10000.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiShadowAntiCulling, true,
+      "Beyond each range, also keep off-screen objects whose sun shadow can fall on screen.\n"
+      "Uses the sun direction; inactive at night and when the sun is near the horizon. Grass excluded.\n"
+      "Changes live.");
+
+    // V845: per-object limit for the shadow check, from its own box height.
+    RTX_OPTION("rtx.dx11", float, kenshiShadowHeightFactor, 50.0f,
+      "Shadow-check an object only up to this many times its own height (still capped by the Shadow Distance).\n"
+      "Tall cliffs, ridges and buildings reach far; small objects and flat ground do not. Characters, grass,\n"
+      "furniture, interiors, lamps and items are never shadow-checked. Changes live. 0 turns the limit off.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiShadowAntiCullingDistance, 15000.0f,
+      "Farthest distance for the shadow check, in game units from the camera. Changes live.\n"
+      "Larger values keep longer evening shadows and cost more memory. Supported range: 0 to 30000.");
+
     RTX_OPTION("rtx.dx11", bool, honourGameCullMode, true,
       "Carry the application's D3D11 rasterizer cull mode into ray tracing instead of forcing all captured geometry to be two-sided.\n"
       "Two-sided-everything hides one-sided geometry in reverse: a wall modelled with its normals facing inward (Kenshi's building interior shells) becomes opaque from the outside, so interiors cannot be seen into. Carrying the real cull mode restores the game's intent for primary rays while Remix's own rtx.enableCullingInSecondaryRays (off by default) keeps shadow rays uncelled, so those surfaces still block light.\n"
@@ -85,12 +128,32 @@ namespace dxvk {
     RTX_OPTION("rtx.dx11", uint32_t, kenshiLightMaxPerFrame, 64u,
       "Maximum lights harvested per frame. Kenshi submits only the light volumes that intersect the view, measured at 9 to 17; this is a guard against a pathological scene, not a tuning knob.");
 
+    // DX11_V849_KENSHI_LIGHT_PROFILES. Written by the Light Types panel; see
+    // rtx_kenshi_light_profiles.h.
+    RTX_OPTION("rtx.dx11", std::string, kenshiLightProfiles, "",
+      "Per-type tuning of Kenshi's local lights, edited in the dev menu under Kenshi > Local Lights > Light Types. One entry per changed type, separated by ';': <type>:b<brightness>:s<emitter size>:y<vertical offset>:t<1 = vertical tube>:l<tube length>, sizes and offsets in game units.\n"
+      "A type is the game-data LIGHT record the light was made from, written as kind-colour[-cone][-radius]. Empty leaves every light as harvested.");
+
     RTX_OPTION("rtx.dx11", float, skyLightFloor, 0.0f,
       "Minimum radiance the sky probe contributes as LIGHT, so night never goes darker than this. 0 disables it.\n"
       "Kenshi's own raster night ambient is a flat 20% of its daytime ambient and comes from a static cube rather than the sky, so it never falls to black the way a path-traced near-black night sky does. This reinstates that floor.\n"
       "Applied as a minimum after rtx.skyBrightness and rtx.skyProbeLightBrightness, so a daylit sky is already above it and is unaffected. The VISIBLE sky is never touched - only the light it casts.\n"
       "NOTE: this reaches only surfaces that can see the sky. It will not light an enclosed interior, whereas Kenshi's raster ambient cube does.");
 
+    // V847: overcast response, driven by Kenshi's own cloud cover (SkyX cloud layer,
+    // uDensityOffset = clouds * 1.4 - 0.8). Overcast = cloud density above half cover,
+    // 0..1: clear weather 0, Deadlands' heavy rain 1. Neutral defaults.
+    RTX_OPTION_ARGS("rtx.dx11", float, kenshiOvercastSunStrength, 1.0f,
+      "Sunlight strength under full overcast, as a fraction of normal. 1 = unchanged.\n"
+      "Follows Kenshi's cloud cover: clear weather is unaffected, partial cloud gets part of it.",
+      args.minValue = 0.0f, args.maxValue = 1.0f, args.flags = RtxOptionFlags::UserSetting);
+    RTX_OPTION_ARGS("rtx.dx11", float, kenshiOvercastSunSoftness, 0.0f,
+      "Sun angular radius in degrees under full overcast: softer shadows and broader, dimmer highlights. 0 = unchanged.\n"
+      "Brightness-neutral, and never narrows the sun below its normal size.",
+      args.minValue = 0.0f, args.maxValue = 30.0f, args.flags = RtxOptionFlags::UserSetting);
+    RTX_OPTION_ARGS("rtx.dx11", float, kenshiOvercastSkyLight, 1.0f,
+      "Sky light under full overcast, as a multiple of normal. 1 = unchanged. The visible sky is not affected.",
+      args.minValue = 0.0f, args.maxValue = 2.0f, args.flags = RtxOptionFlags::UserSetting);
     // DEFAULT INFERRED (see file header note).
     RTX_OPTION("rtx.dx11", bool, kenshiAmbientMapDrive, true,
       "Apply Kenshi's own per-region ambient map, so lighting varies between biomes as it does in raster.\n"
@@ -98,7 +161,6 @@ namespace dxvk {
       "Set to False to light every region identically, which is the behaviour before this option existed.\n"
       "NOTE: enabling this makes the sun DIMMER in most of the world, since the map's alpha is below 1 nearly everywhere. Expect to raise rtx.dx11.kenshiSunRadiance afterwards.");
 
-    // DEFAULT INFERRED (see file header note).
     // Kenshi's lighting is a metallic workflow; these options feed its authored inputs into Remix's
     // equivalents. Wetness is weather-driven, so it only shows during rain or near water.
     RTX_OPTION("rtx.dx11", float, kenshiWetness, 0.0f,
@@ -107,10 +169,13 @@ namespace dxvk {
       "and characters alike.\n"
       "0 disables it; 1 reproduces the game's own strength; above 1 amplifies.\n"
       "\n"
-      "Amplification is usually necessary. Kenshi's wetness peaks at about 0.64 in heavy rain (measured over a "
-      "multi-hour run), and its own response curve barely responds below 0.7 - at the game's ceiling a rough "
-      "surface's gloss lifts by 0.03, which is invisible. Around 1.5 turns that ceiling into the saturated wet look. "
-      "The result is clamped, so no value here can push wetness past the game's own maximum.\n"
+      "Kenshi's own wetness reaches about 1.0 in heavy rain, and its response is steep near the top, so 1 is the "
+      "raster match. Above 1 only brings the wet look on sooner as a shower starts; the result is clamped, so no "
+      "value here can push wetness past the game's own maximum.\n"
+      "\n"
+      "Wetness raises gloss toward 0.5 but never lowers it. The game also dulls already-glossy surfaces in the rain; "
+      "that half is deliberately not reproduced. Surfaces the game never wets - triplanar rock and ore, water, "
+      "distant towns - stay dry, and building interiors stay dry as in the game.\n"
       "\n"
       "This is WEATHER state - with clear skies and no water nearby the game's own wetness is zero and no setting "
       "here will show anything.");
@@ -198,6 +263,19 @@ namespace dxvk {
     RTX_OPTION("rtx.dx11", float, kenshiFogVolumeDensityScale, 1.0f,
       "Multiplier on the density of Kenshi's local fog volumes. 1.0 is what the game computes; raise for thicker biome fog.");
 
+    RTX_OPTION_ARGS("rtx.dx11", bool, kenshiPhysicalFogVolumes, false,
+      "Render Kenshi's local fog shapes with Remix volumetric lighting, using their authored density and colour.\n"
+      "Requires volumetric lighting. Blends to Kenshi's unlit fog colour over the last 20% of its range and continues biome fog beyond it. Does not change global distance fog.",
+      args.flags = RtxOptionFlags::UserSetting);
+
+    // Low initial fill: the current 0.015 radiance scale times Kenshi's 0.08 night floor.
+    // Keep it independent of actual sky/sun lighting so it survives dark and occluded views.
+    RTX_OPTION_ARGS("rtx.dx11", float, kenshiFogVolumeAmbient, 0.0012f,
+      "Constant ambient lighting for physically lit biome fog, tinted by each volume's colour.\n"
+      "Accumulates with fog thickness, even in shadow or at night. 0 disables the fill.\n"
+      "Does not illuminate objects or affect other volumetrics. In linear radiance units.",
+      args.minValue = 0.0f, args.flags = RtxOptionFlags::UserSetting);
+
     // DEFAULT INFERRED (see file header note).
     RTX_OPTION("rtx.dx11", bool, kenshiFogVolumes, true,
       "Recognise Kenshi's local fog volumes (the biome fog clouds) and keep their hull geometry out of the ray-traced scene.\n"
@@ -278,12 +356,15 @@ namespace dxvk {
       "Brightness of Kenshi's rain billboards after their captured sun-height factor.\n"
       "Rain is an additive forward raster contribution but becomes HDR emission in path tracing, so 1.0 is much too strong under Remix's tone mapper. 0.05 is the raster-matched default; 0 hides rain completely. This affects rain only, not dust, smoke, haze, lighting or reflections.");
 
-    // Written automatically every frame when kenshiAmbientMapDrive is on; a
-    // neutral tint is the correct inert default.
-    RTX_OPTION("rtx.dx11", Vector3, kenshiAmbientTint, Vector3(1.0f, 1.0f, 1.0f),
-      "Per-region ambient tint recovered from Kenshi's ambient map. Written automatically every frame when rtx.dx11.kenshiAmbientMapDrive is on; setting it by hand has no lasting effect.");
+    // V848: how much Remix's auto-exposure acts on rain. 1 = unchanged behaviour.
+    RTX_OPTION_ARGS("rtx.dx11", float, kenshiRainExposureInfluence, 1.0f,
+      "How much Remix's auto-exposure affects rain brightness. 1 = full effect (rain is ordinary HDR light and brightens or dims with the scene's exposure).\n"
+      "0 = no effect: rain keeps the on-screen brightness it has at clear-daylight exposure in every scene, as raster rain does. Values between blend the two. Rain Brightness still sets the overall level.",
+      args.minValue = 0.0f, args.maxValue = 1.0f, args.flags = RtxOptionFlags::UserSetting);
 
-    // Kill switch for the baked-projection blood path; set False to rule blood out without a rebuild.
+    // DX11_V521. Kill switch for the baked-projection blood path. ON by
+    // default; the V517-V519 boot crash was a stale precompiled header, not
+    // this code, and it is fixed. Set False to rule blood out without a rebuild.
     RTX_OPTION("rtx.dx11", bool, kenshiBlood, true,
       "Reproduce Kenshi's own character, creature and severed-limb blood in the path tracer.\n"
       "The cylindrical projection is baked once per mesh from the BIND-POSE position and normal buffers - the same inputs the game's own vertex shader reads - and carried on a dedicated per-mesh buffer. It costs nothing per frame and is independent of pose, camera and blood amount.\n"
@@ -523,6 +604,13 @@ namespace dxvk {
       "The test is the light's REACH against the view, not whether its position is on screen, so a distant lightning flash bright enough to light the whole scene is covered too.\n"
       "Off restores the stock 100-frame delay for every light.");
 
+    // V841. See kenshi_light_ac in rtx_light_manager.cpp.
+    RTX_OPTION("rtx.dx11", bool, kenshiLightAntiCulling, true,
+      "Keep local lights the game culls off-screen while their path-traced light still reaches the screen.\n"
+      "Lights the game switches off are still removed. Only lamp-sized lights whose position and cone\n"
+      "have not changed for about two seconds qualify, so lightning and moving spotlights keep their\n"
+      "normal lifetime. Changes live. Off restores the previous behaviour.");
+
     RTX_OPTION("rtx.dx11", uint32_t, kenshiLightDropGraceFrames, 3u,
       "How many consecutive frames a light must be missing before Light Drop When Visible removes it.\n"
       "Guards against a one-frame gap in submission - the per-frame harvest cap, or a volume briefly clipped - reading as the game switching the light off. Useful range: 2 to 10. Requires Light Drop When Visible.");
@@ -538,6 +626,56 @@ namespace dxvk {
 
     RTX_OPTION("rtx.dx11", uint32_t, kenshiLightGcStatsInterval, 600u,
       "How many frames between Light GC census lines. Requires Light GC Stats.");
+
+    // V857: capture-layer CPU reductions. Each can be switched off live to compare against the V856 behaviour.
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuPreparedMeshes, true,
+      "Reuse the prepared result of an unchanged ordinary rigid mesh draw, as terrain already does.\n"
+      "A draw with the same shaders, vertex/index buffers and their write revisions, pixel-shader constants, textures, "
+      "samplers and pipeline state as one prepared within the last 120 frames takes that result; only its transforms "
+      "come from the current draw. Skinned, blended, blood-bearing, vertex-coloured, instanced, construction and other "
+      "special Kenshi materials are always prepared from scratch. Off prepares every mesh draw from scratch.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuShaderClassification, true,
+      "Classify once per shader which game-state constants it declares (sun, fog volumes, distance fog, local lights), "
+      "and run those detectors only for draws whose shaders declare them. Non-triangle draws whose shaders declare "
+      "none are rejected before the detectors. The result is identical; off runs every detector on every draw.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuFrameCameraReuse, true,
+      "Give a draw the frame's established camera when its worldViewProj, with its own world matrix factored out, "
+      "already equals that camera, instead of rebuilding view and projection from the draw. Draws that do not match "
+      "rebuild it as before. Off rebuilds the camera for every draw.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuLeanEnqueue, true,
+      "Move each prepared draw into its render-thread command instead of copying it, and let a render-thread command "
+      "chunk hold 16 KiB instead of 4 KiB, so a captured draw no longer needs a chunk of its own. Off restores the copy "
+      "and the 4 KiB chunk. Changes live.");
+
+    // V858: further capture-layer CPU reductions, switchable live like V857's.
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuEarlyOffscreenReject, true,
+      "Reject a draw into an auxiliary colour target (shadow map, reflection, cubemap) as soon as its target is known, "
+      "before stream capture, bounds, skinning, hashing and transform extraction. Such draws never reach the RT scene; "
+      "the offscreen gate after transform extraction drops them after all that work. Off restores the late rejection. "
+      "Changes live.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuCameraBeforeDiscovery, true,
+      "When a draw has no usable camera recipe, test whether its own constant-buffer matrices prove the frame's "
+      "established camera before running generic projection discovery, and keep the result as its recipe. Also lets "
+      "the recipe store hold 4096 shapes instead of 256. Off restores discovery for every recipe miss. Changes live.");
+
+    // V859: further capture-layer CPU reductions, switchable live like V857's and V858's.
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuInlineHashes, true,
+      "Compute a draw's geometry hashes on the game's render thread when they need no buffer reads, as for "
+      "device-local buffers, instead of handing a trivial job to a worker thread. Off schedules every hash job. "
+      "Changes live.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuFastKeys, true,
+      "Build the prepared-terrain and material-reuse cache keys from per-shader layouts derived once, in buffers "
+      "that keep their capacity, instead of walking shader reflection and allocating on every draw. The key bytes "
+      "are unchanged; with telemetry the first 256 terrain keys are checked against the original construction. "
+      "Off restores the original construction. Changes live.");
+
+    // V860: interior clip slots derived once per shader, switchable live like the other capture-CPU reductions.
+    RTX_OPTION("rtx.dx11", bool, kenshiCpuInteriorSlotCache, true,
+      "Look up a pixel shader's interior clip slot (its interiorClip or interiorMask texture) from a per-shader cache "
+      "instead of searching its texture names on every draw. Interior clipping uses it on every draw while an "
+      "interior is active, and so does the telemetry interior probe, which then also skips its log-once lock for "
+      "shaders it has seen. With telemetry the first 256 lookups are checked against the search. Off restores the "
+      "per-draw search. Changes live.");
   };
 
 }

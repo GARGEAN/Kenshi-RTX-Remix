@@ -5,6 +5,8 @@
 #include "rtx_render/rtx_option.h"
 #include "imgui/imgui.h"
 
+#include <array>
+
 namespace dxvk {
   struct MemoryTrackerSettings {
     RTX_OPTION_FLAG("rtx.profiler.memory", bool, enable, false, RtxOptionFlags::NoSave, "Enables the memory profiler which allows users to inspect Remix resources using the profiler tool in the Dev Settings Remix window.  This option is disabled by default, and must be enabled from application launch to work correctly.");
@@ -138,6 +140,78 @@ namespace dxvk {
 
   void GpuMemoryTracker::updateSize(size_t size) {
     m_stats.size = size;
+  }
+
+  void GpuMemoryTracker::markOwnerReleased() {
+    if (!MemoryTrackerSettings::enable()) {
+      return;
+    }
+    std::lock_guard<mutex> lock(s_mutex);
+    m_stats.ownerReleased = true;
+  }
+
+  // V852: device-resident allocations only (heap 0 is what runs out). Buffers
+  // carry no extent, so they are grouped by a size class instead.
+  void GpuMemoryTracker::logCensus(uint32_t frame) {
+    if (!MemoryTrackerSettings::enable()) {
+      KENSHI_DIAGNOSTIC_INFO("[VramCensus V852] unavailable - set rtx.profiler.memory.enable = True (from launch).");
+      return;
+    }
+    struct Row { std::string key; size_t bytes = 0; uint32_t count = 0; };
+    struct CategoryRow { size_t live = 0, released = 0, dedicated = 0; uint32_t liveCount = 0, releasedCount = 0; };
+    std::unordered_map<std::string, Row> groups;
+    std::array<CategoryRow, DxvkMemoryStats::Category::Count> categories {};
+    size_t hostBytes = 0;
+    {
+      std::lock_guard<mutex> lock(s_mutex);
+      for (const GpuMemoryTracker* tracker : s_tracker) {
+        const Stats& s = tracker->m_stats;
+        if (!s.isDeviceResident) { hostBytes += s.size; continue; }
+        auto& c = categories[std::min<uint32_t>(s.category, DxvkMemoryStats::Category::Count - 1)];
+        (s.ownerReleased ? c.released : c.live) += s.size;
+        ++(s.ownerReleased ? c.releasedCount : c.liveCount);
+        if (s.dedicated) c.dedicated += s.size;
+        std::string key;
+        if (s.type == Image) {
+          key = str::format("cat=", uint32_t(s.category), " '", s.getName(), "' fmt=", uint32_t(s.format),
+            " ", s.extents.width, "x", s.extents.height, "x", s.extents.depth);
+        } else {
+          const char* sizeClass = s.size >= (32u << 20) ? ">=32M" : s.size >= (4u << 20) ? "4-32M"
+            : s.size >= (256u << 10) ? "256K-4M" : "<256K";
+          key = str::format("cat=", uint32_t(s.category), " '", s.getName(), "' buffer ", sizeClass);
+        }
+        key += s.ownerReleased ? " RELEASED" : "";
+        key += s.dedicated ? " dedicated" : "";
+        Row& row = groups[key];
+        row.key = key;
+        row.bytes += s.size;
+        ++row.count;
+      }
+    }
+    KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " hostVisibleOnlyMiB=", hostBytes >> 20));
+    for (uint32_t i = 0; i < categories.size(); ++i) {
+      const auto& c = categories[i];
+      if (!c.live && !c.released) continue;
+      KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " cat=", i,
+        " liveMiB=", c.live >> 20, " live=", c.liveCount,
+        " ownerReleasedMiB=", c.released >> 20, " ownerReleased=", c.releasedCount,
+        " dedicatedMiB=", c.dedicated >> 20));
+    }
+    std::vector<const Row*> sorted;
+    sorted.reserve(groups.size());
+    for (const auto& entry : groups) sorted.push_back(&entry.second);
+    std::sort(sorted.begin(), sorted.end(), [](const Row* a, const Row* b) { return a->bytes > b->bytes; });
+    for (uint32_t i = 0; i < sorted.size() && i < 80u; ++i) {
+      KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " top#", i,
+        " MiB=", sorted[i]->bytes >> 20, " n=", sorted[i]->count, " ", sorted[i]->key));
+    }
+    uint32_t listed = 0;
+    for (const Row* row : sorted) {
+      if (listed == 40u) break;
+      if (row->key.find(" RELEASED") == std::string::npos) continue;
+      KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] frame=", frame, " released#", listed++,
+        " MiB=", row->bytes >> 20, " n=", row->count, " ", row->key));
+    }
   }
 
   const char* GpuMemoryTracker::Stats::getName() const {

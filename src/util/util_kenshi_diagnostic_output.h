@@ -1,15 +1,27 @@
 #pragma once
 
-// Shipping policy: diagnostic code stays available, but cannot create/write files.
-// Future diagnostic builds: change 0 to 1 (or define this macro to 1 globally),
-// rebuild BOTH DLLs including their PCH, then enable Project Telemetry as needed.
-// Independent of runtime options, environment variables and initialization order.
+// Diagnostic file output: logs, boot breadcrumbs, metrics/traces and Ctrl+Alt+O
+// captures. Crash dumps are separate (DXVK_KENSHI_CRASH_DUMPS).
+//   0 = never, 1 = always, 2 = rtx.dx11.kenshiTelemetry as configured at launch.
+// Loggers open their files during DLL load, before any option exists, so mode 2
+// reads that key itself (user.conf > rtx.conf > dxvk.conf) once per DLL and keeps
+// it for the process. Changing it takes a restart, not a rebuild.
 #ifndef DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT
-#define DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT 0
+#define DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT 2
 #endif
 
 namespace dxvk::kenshi_telemetry {
-  inline constexpr bool fileOutputEnabled() {
-    return DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT != 0;
+  // util/config/config.cpp. Must not log: the logger's constructor calls it first.
+  bool readLaunchFileOutput();
+
+  inline bool fileOutputEnabled() {
+#if DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT == 0
+    return false;
+#elif DXVK_KENSHI_DIAGNOSTIC_FILE_OUTPUT == 1
+    return true;
+#else
+    static const bool launchValue = readLaunchFileOutput();
+    return launchValue;
+#endif
   }
 }

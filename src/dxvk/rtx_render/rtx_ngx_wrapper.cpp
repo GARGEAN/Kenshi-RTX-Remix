@@ -30,6 +30,7 @@
 
 #include "rtx_ngx_wrapper.h"
 #include "rtx_matrix_helpers.h"
+#include "../../util/util_kenshi_telemetry.h"
 
 // DX11_V225: the DLSS-D helper headers reference these DLSS-D "Alpha" parameter
 // names, but depending on which nvsdk_ngx_defs_dlssd.h wins the shared include
@@ -700,6 +701,12 @@ namespace dxvk
       Logger::err(str::format("Failed to create DLSS-RR feature: ", resultToString(result)));
       return;
     }
+
+    // V852: NGX allocates its own VRAM outside Remix's allocator; report it.
+    unsigned long long ngxBytes = 0;
+    if (NVSDK_NGX_SUCCEED(NGX_DLSS_GET_STATS(m_parameters, &ngxBytes)))
+      KENSHI_DIAGNOSTIC_INFO(str::format("[VramCensus V852] DLSS-RR feature created; NGX VRAM allocated MiB=",
+        ngxBytes >> 20, " (", ngxBytes, " bytes)"));
   }
 
   void NGXRayReconstructionContext::releaseNGXFeature() {

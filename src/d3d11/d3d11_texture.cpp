@@ -2,10 +2,23 @@
 #include "d3d11_initializer.h"
 #include "d3d11_gdi.h"
 #include "d3d11_texture.h"
+#include "../util/util_kenshi_vram_census.h"
 
 #include "../dxvk/imgui/dxvk_imgui.h"
 
 namespace dxvk {
+
+  template<typename T>
+  static void registerVramTexture(T* owner, D3D11CommonTexture& texture,
+      const D3D11_COMMON_TEXTURE_DESC* desc) {
+    if (!kenshi_telemetry::enabled()) return;
+    const auto image = texture.GetImage();
+    if (image != nullptr)
+      vram_census::add(owner, image.ptr(), image->memSize(), true,
+        (image->memFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
+        desc->Usage, desc->BindFlags, desc->CPUAccessFlags, desc->MiscFlags);
+  }
+
   
   D3D11CommonTexture::D3D11CommonTexture(
           ID3D11Resource*             pInterface,
@@ -212,8 +225,26 @@ namespace dxvk {
                        | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     }
     
+    // V852: name game textures by role so the VRAM census can tell Kenshi's
+    // render targets from its sampled textures. Static strings only.
+    const char* imageName = "d3d11 tex default";
+    if (m_desc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
+      imageName = "d3d11 tex depth";
+    else if ((m_desc.BindFlags & D3D11_BIND_RENDER_TARGET) && (m_desc.MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS))
+      imageName = "d3d11 tex genmips";
+    else if (m_desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+      imageName = "d3d11 tex rendertarget";
+    else if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+      imageName = "d3d11 tex uav";
+    else if (m_desc.Usage == D3D11_USAGE_DYNAMIC)
+      imageName = "d3d11 tex dynamic";
+    else if (m_desc.Usage == D3D11_USAGE_STAGING)
+      imageName = "d3d11 tex staging";
+    else if (m_desc.Usage == D3D11_USAGE_IMMUTABLE)
+      imageName = "d3d11 tex immutable";
+
     if (vkImage == VK_NULL_HANDLE)
-      m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties, DxvkMemoryStats::Category::AppTexture, "d3d11 texture");
+      m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties, DxvkMemoryStats::Category::AppTexture, imageName);
     else
       m_image = m_device->GetDXVKDevice()->createImageFromVkImage(imageInfo, vkImage);
   }
@@ -232,6 +263,10 @@ namespace dxvk {
     // release; the UI thread drains it and honors keepTexturesForTagging.
     if (m_image != nullptr && m_image->getHash() != 0ull)
       ImGUI::QueueReleaseTexture(m_image->getHash());
+
+    // V852: Kenshi let go of this texture; the census reports it if it lives on.
+    if (m_image != nullptr)
+      m_image->markOwnerReleased();
   }
   
   
@@ -929,12 +964,12 @@ namespace dxvk {
     m_interop (this, &m_texture),
     m_surface (this, &m_texture),
     m_resource(this) {
-    
+    registerVramTexture(this, m_texture, pDesc);
   }
   
   
   D3D11Texture1D::~D3D11Texture1D() {
-    
+    vram_census::remove(this);
   }
   
   
@@ -1019,7 +1054,7 @@ namespace dxvk {
     m_interop (this, &m_texture),
     m_surface (this, &m_texture),
     m_resource(this) {
-    
+    registerVramTexture(this, m_texture, pDesc);
   }
 
 
@@ -1033,12 +1068,12 @@ namespace dxvk {
     m_interop (this, &m_texture),
     m_surface (this, &m_texture),
     m_resource(this) {
-    
+    registerVramTexture(this, m_texture, pDesc);
   }
   
   
   D3D11Texture2D::~D3D11Texture2D() {
-    
+    vram_census::remove(this);
   }
   
   
@@ -1140,12 +1175,12 @@ namespace dxvk {
     m_texture (this, pDevice, pDesc, D3D11_RESOURCE_DIMENSION_TEXTURE3D, 0, VK_NULL_HANDLE),
     m_interop (this, &m_texture),
     m_resource(this) {
-    
+    registerVramTexture(this, m_texture, pDesc);
   }
   
   
   D3D11Texture3D::~D3D11Texture3D() {
-    
+    vram_census::remove(this);
   }
   
   

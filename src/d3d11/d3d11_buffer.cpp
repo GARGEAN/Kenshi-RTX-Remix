@@ -3,6 +3,7 @@
 #include "d3d11_device.h"
 
 #include "../dxvk/dxvk_data.h"
+#include "../util/util_kenshi_vram_census.h"
 
 namespace dxvk {
   
@@ -78,7 +79,21 @@ namespace dxvk {
 
     // Create the buffer and set the entire buffer slice as mapped,
     // so that we only have to update it when invalidating th buffer
-    m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, GetMemoryFlags(), DxvkMemoryStats::Category::AppBuffer, "d3d11 buffer");
+    // V852: name game buffers by role and usage for the VRAM census.
+    static const char* const kBufferNames[3][7] = {
+      { "d3d11 vb default", "d3d11 ib default", "d3d11 vb+ib default", "d3d11 cb default", "d3d11 srv buf default", "d3d11 uav buf default", "d3d11 buf default" },
+      { "d3d11 vb immutable", "d3d11 ib immutable", "d3d11 vb+ib immutable", "d3d11 cb immutable", "d3d11 srv buf immutable", "d3d11 uav buf immutable", "d3d11 buf immutable" },
+      { "d3d11 vb dynamic", "d3d11 ib dynamic", "d3d11 vb+ib dynamic", "d3d11 cb dynamic", "d3d11 srv buf dynamic", "d3d11 uav buf dynamic", "d3d11 buf dynamic" } };
+    const uint32_t usageRow = pDesc->Usage == D3D11_USAGE_IMMUTABLE ? 1u : pDesc->Usage == D3D11_USAGE_DYNAMIC ? 2u : 0u;
+    const UINT bind = pDesc->BindFlags;
+    const uint32_t roleColumn =
+        (bind & D3D11_BIND_VERTEX_BUFFER) && (bind & D3D11_BIND_INDEX_BUFFER) ? 2u
+      : (bind & D3D11_BIND_VERTEX_BUFFER) ? 0u
+      : (bind & D3D11_BIND_INDEX_BUFFER) ? 1u
+      : (bind & D3D11_BIND_CONSTANT_BUFFER) ? 3u
+      : (bind & D3D11_BIND_UNORDERED_ACCESS) ? 5u
+      : (bind & D3D11_BIND_SHADER_RESOURCE) ? 4u : 6u;
+    m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, GetMemoryFlags(), DxvkMemoryStats::Category::AppBuffer, kBufferNames[usageRow][roleColumn]);
     m_mapped = m_buffer->getSliceHandle();
 
     m_mapMode = DetermineMapMode();
@@ -86,11 +101,18 @@ namespace dxvk {
     // For Stream Output buffers we need a counter
     if (pDesc->BindFlags & D3D11_BIND_STREAM_OUTPUT)
       m_soCounter = CreateSoCounterBuffer();
+    vram_census::add(this, m_buffer.ptr(), pDesc->ByteWidth, false,
+      (m_buffer->memFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
+      pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pDesc->MiscFlags);
   }
   
   
   D3D11Buffer::~D3D11Buffer() {
+    vram_census::remove(this);
     prepared_terrain::retired(this);
+    // V852: Kenshi let go of this buffer; the census reports it if it lives on.
+    if (m_buffer != nullptr)
+      m_buffer->markOwnerReleased();
   }
   
   

@@ -1063,6 +1063,15 @@ namespace dxvk {
   }
 
 
+  // V859: Remix compiles that finish during play are persisted when their batch drains. The prewarm monitor that
+  // saves the pipeline cache has stopped by then, and Kenshi's exit often faults before the cache's own save at
+  // teardown, so an in-game compile was otherwise repeated on every launch. The save skips unchanged data.
+  static void saveDrainedRemixCompiles(DxvkPipelineManager* pipeManager) {
+    if (pipeManager != nullptr)
+      pipeManager->savePipelineCache();
+  }
+
+
   void DxvkStateCache::workerFunc() {
     env::setThreadName("dxvk-shader");
 
@@ -1115,7 +1124,8 @@ namespace dxvk {
 
 // NV-DXVK start
       if (item.isRemixShader) {
-        --m_workerCompilingRemixShaders;
+        if (--m_workerCompilingRemixShaders == 0)
+          saveDrainedRemixCompiles(m_pipeManager);
       }
 // NV-DXVK end
 
