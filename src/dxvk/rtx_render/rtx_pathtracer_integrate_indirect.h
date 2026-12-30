@@ -52,6 +52,8 @@ namespace dxvk {
   private:
     static DxvkRaytracingPipelineShaders getPipelineShaders(const bool useRayQuery, const bool serEnabled, const bool ommEnabled, const bool useNeeCache, const bool includePortals, const bool pomEnabled, const bool nrcEnabled, const bool wboitEnbaled);
     Rc<DxvkShader> getComputeShader(const bool useNeeCache, const bool nrcEnabled, const bool wboitEnabled) const;
+    static DxvkRaytracingPipelineShaders getSharcUpdatePipelineShaders(const bool ommEnabled, const bool wboitEnabled);
+    static DxvkRaytracingPipelineShaders getSharcQueryPipelineShaders(const bool serEnabled, const bool ommEnabled, const bool pomEnabled, const bool wboitEnabled);
     void logIntegrateIndirectMode();
     
     IntegrateIndirectMode m_integrateIndirectMode;

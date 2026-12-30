@@ -143,6 +143,22 @@ namespace dxvk {
       memReq.memoryRequirements.alignment = align(memReq.memoryRequirements.alignment , memAlloc.bufferImageGranularity());
     }
 
+    if (m_info.stored) {
+      const auto* format = this->formatInfo();
+      m_storeMips.resize(m_info.mipLevels);
+      for (uint32_t mip = 0; mip < m_info.mipLevels; ++mip) {
+        const VkExtent3D blocks = util::computeBlockCount(this->mipLevelExtent(mip), format->blockSize);
+        m_storeMips[mip] = m_storeSize;
+        m_storeSize += VkDeviceSize(blocks.width) * blocks.height * format->elementSize * m_info.numLayers;
+        m_storeSize = align(m_storeSize, VkDeviceSize(16));
+      }
+      const VkDeviceMemory memory = memAlloc.unusedImageMemory(memReq.memoryRequirements);
+      if (m_vkd->vkBindImageMemory(m_vkd->device(), m_image.image, memory, 0) != VK_SUCCESS)
+        throw DxvkError("DxvkImage::DxvkImage: Failed to bind device memory");
+      m_tracker.finalize(0, false, false);
+      return;
+    }
+
     // Use high memory priority for GPU-writable resources
     bool isGpuWritable = (m_info.access & (
       VK_ACCESS_SHADER_WRITE_BIT                  |
@@ -193,7 +209,7 @@ namespace dxvk {
   DxvkImage::~DxvkImage() {
     // This is a bit of a hack to determine whether
     // the image is implementation-handled or not
-    if (m_image.memory.memory() != VK_NULL_HANDLE)
+    if (m_image.memory.memory() != VK_NULL_HANDLE || m_info.stored)
       m_vkd->vkDestroyImage(m_vkd->device(), m_image.image, nullptr);
   }
 

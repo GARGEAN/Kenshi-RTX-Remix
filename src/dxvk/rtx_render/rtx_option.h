@@ -22,6 +22,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <cassert>
@@ -615,6 +616,17 @@ namespace dxvk {
     }
 
     const T& getValue() const {
+#if !RTX_OPTION_DEBUG_LOGGING
+      // A number or switch is worked out on the side and published by one aligned
+      // write (resolveValue, copyValue), so a reader sees the old or the new
+      // value, never a part of it, and needs no lock. That matters with thousands
+      // of reads per draw and frame. Lists, texts and vectors keep the lock.
+      if constexpr ((std::is_arithmetic_v<T> || std::is_enum_v<T>) && sizeof(T) <= sizeof(int64_t)) {
+        assert(RtxOptionImpl::isInitialized() && "Trying to access an RtxOption before the config files have been loaded.");
+        std::atomic_signal_fence(std::memory_order_seq_cst); // the compiler must read again each time
+        return *getResolvedValuePtr<T>();
+      }
+#endif
       std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
       assert(RtxOptionImpl::isInitialized() && "Trying to access an RtxOption before the config files have been loaded."); 
 #if RTX_OPTION_DEBUG_LOGGING

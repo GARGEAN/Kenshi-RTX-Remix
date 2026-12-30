@@ -150,6 +150,7 @@ namespace dxvk {
   struct DxvkShaderResourceSlot {
     Rc<DxvkSampler>    sampler;
     Rc<DxvkImageView>  imageView;
+    Rc<DxvkImageView>  storedView; // what was bound, if imageView is a copy of it
     Rc<DxvkBufferView> bufferView;
     DxvkBufferSlice    bufferSlice;
     Rc<DxvkAccelStructure> accelStructure;

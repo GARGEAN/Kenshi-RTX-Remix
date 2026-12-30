@@ -176,6 +176,7 @@ namespace dxvk {
     ImportanceSampled = 0,   // Importance sampled integration - provides the noisiest output and used primarily for reference comparisons
     ReSTIRGI = 1,            // Importance Sampled + ReSTIR GI integrations
     NeuralRadianceCache = 2, // Implements a live trained neural network to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.
+    Sharc = 3,               // World space radiance cache in a hash grid, filled by a sparse update pass and read by the indirect pass to end paths early.
   
     Count
   };
@@ -679,7 +680,9 @@ namespace dxvk {
                    "2: RTX Neural Radiance Cache (NRC). NRC is an AI based world space radiance cache. It is live trained by the path tracer\n"
                    "   and allows paths to terminate early by looking up the cached value and saving performance.\n"
                    "   NRC supports infinite bounces and often provides results closer to that of reference than ReSTIR GI\n"
-                   "   while improving performance in scenarios where ray paths have 2 or more bounces on average.\n",
+                   "   while improving performance in scenarios where ray paths have 2 or more bounces on average.\n"
+                   "3: SHaRC (Spatially Hashed Radiance Cache). Reflected light is kept in a grid of world space cells, so most paths\n"
+                   "   end after one bounce while still carrying light from many. Replaces ReSTIR GI.\n",
                    args.environment = "RTX_INTEGRATE_INDIRECT_MODE",
                    args.flags = RtxOptionFlags::UserSetting);
     // DX11: default to TAAU, not DLSS. TAA-Upscaling is vendor-agnostic (works on NVIDIA,
@@ -1051,11 +1054,11 @@ namespace dxvk {
                  "Note that it doesn't modify the shadow ray, and only applies a falloff when calculating a direct illumination.");
 
       RTX_OPTION("rtx.shadowTerminator", bool, enableOffset, true,
-                 "Offset the shadow ray origin along the triangle vertex normals to avoid self-intersection. "
-                 "Helps to remove the triangular shadow artifacts on a terminator region. "
-                 "Note that it may introduce a noticeable light leaking if the geometry is low-poly.");
-      RTX_OPTION("rtx.shadowTerminator", float, maxArea, 0.05f, "If a polygon area is larger than this value (in square meters), then a shadow terminator offset will not be applied.");
-      RTX_OPTION("rtx.shadowTerminator", float, maxLength, 0.02f, "Clamp shadow terminator length by this value (in meters).");
+                 "Where a surface hides itself from the light close by, trace a second shadow ray from its smooth shape. "
+                 "Removes the triangular shadows where light turns away from a surface. Shadows of other objects keep their place.");
+      RTX_OPTION("rtx.shadowTerminator", float, maxAngle, 30.f, "Angle in degrees between a triangle and its vertex normals from which the offset is not applied to buildings, rocks and other large pieces; it fades out over the 5 degrees below. "
+                 "Higher values smooth coarser shapes but let light leak onto dark walls.");
+      RTX_OPTION("rtx.shadowTerminator", float, maxAngleGround, 45.f, "The same limit for the ground and for small triangles such as those of characters.");
     };
 
     // Light Selection/Sampling Options
@@ -1354,8 +1357,9 @@ namespace dxvk {
                "\n"
                "Set to False to fall back to the legacy flag if this makes things worse - the resolver\n"
                "only overrides when its confidence is high, and every override is logged.");
-    RTX_OPTION("rtx", uint, vramBudgetLimitMiB, 3584,
-               "Ceiling, in mebibytes, on how much VRAM Remix allocates for itself.\n"
+    RTX_OPTION("rtx", uint, vramBudgetLimitMiB, 0,
+               "Ceiling, in mebibytes, on how much VRAM Remix allocates for itself. 0, the default, sets none:\n"
+               "3584 left 0.3 GB for textures once the direct scene needed far more, and they flickered.\n"
                "This budgets only Remix's own resources - material textures, its buffers, acceleration\n"
                "structures, opacity micromaps, render targets and replacement geometry. The rest of the\n"
                "card stays available to the game, so the GPU is still fully utilised; this only stops\n"
@@ -1364,7 +1368,7 @@ namespace dxvk {
                "left after Remix's non-texture allocations, and textures are demoted to fit. Resources\n"
                "sized by the scene rather than by budget (render targets, acceleration structures) are\n"
                "counted against the ceiling but cannot themselves be shrunk to honour it.\n"
-               "Set to 0 to disable the cap and use the driver-reported budget as before.");
+               "Without a ceiling the driver-reported budget decides.");
     RTX_OPTION("rtx", uint, limitedBonesPerVertex, 4,
                "Limit the number of bone influences per vertex for replacement geometry.  D3D11 games were limited to 4, which is the default.  In rare instances you may want to increase this based on your preference for replaced assets.  This config only takes affect when set on startup via the rtx.conf.");
 

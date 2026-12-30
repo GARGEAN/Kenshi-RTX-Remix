@@ -23,6 +23,16 @@ namespace kenshi_farm {
     return matrix;
   }
 
+  // The game never initialises the size and height of a plant that has not grown yet, so after loading a save
+  // an empty field carries random memory. A rasterizer clips such a plant away; here it would stretch the
+  // acceleration structure and slow every ray. Real sizes stay below 3.
+  static bool plantPlausible(const float* data) {
+    for (uint32_t i = 0; i < 8u; ++i) if (!std::isfinite(data[i])) return false;
+    // Random memory can also be a mere hundred times too large, which would cover the whole view.
+    if (std::abs(data[0]) > 2000.f || std::abs(data[1]) > 2000.f || std::abs(data[2]) > 2000.f || std::abs(data[3]) > 200.f) return false;
+    return std::abs(data[4]) <= 10.f && std::abs(data[6]) <= 1.1f && std::abs(data[7]) <= 1.1f;
+  }
+
   static uint32_t plantColour(float random, const float* colourDeath) {
     const float death = random < 0.f ? 0.f : std::clamp(colourDeath[3], 0.f, 1.f);
     uint32_t bgra = 0xff000000u;
@@ -170,8 +180,9 @@ namespace kenshi_farm {
     uint64_t poseHash = entry.streamHash;
     for (uint32_t i = 0; i < plantCount; ++i) {
       if (!entry.bounds[i].isValid()) continue;
-      const float* data = constants + i * 8u;
-      for (uint32_t j = 0; j < 8u; ++j) if (!std::isfinite(data[j])) return false;
+      // Such a plant shrinks to nothing at the farm's centre; the others stay as they are.
+      static constexpr float ungrown[8] = { 0.f, 0.f, 0.f, 0.f, 1.e-4f, 0.f, 1.f, 0.f };
+      const float* data = plantPlausible(constants + i * 8u) ? constants + i * 8u : ungrown;
       result.minBoneIndex = std::min(result.minBoneIndex, i);
       auto& matrix = result.pBoneMatrices[i];
       matrix = plantMatrix(data, constants + 1040u);

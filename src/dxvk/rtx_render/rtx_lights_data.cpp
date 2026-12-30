@@ -449,6 +449,10 @@ namespace dxvk {
     output.m_cachedHash = XXH64(&legacyStableRadius, sizeof(legacyStableRadius), output.m_cachedHash);
     output.m_cachedHash = XXH64(&output.m_cachedHash, sizeof(output.m_cachedHash), shapingHash);
 
+    // A light from Kenshi's own list is known by its object, so it stays the same light when it moves.
+    if (light.KenshiId != 0)
+      output.m_cachedHash = XXH64(&light.KenshiId, sizeof(light.KenshiId), (XXH64_hash_t) RtLightType::Sphere);
+
     return output;
   }
 

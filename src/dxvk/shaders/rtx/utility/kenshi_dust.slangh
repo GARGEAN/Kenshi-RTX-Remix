@@ -1,0 +1,24 @@
+#pragma once
+
+// How much a pixel's dust, smoke and fire let through and how far away they
+// are, for the fog in the composite pass. Fog behind them has to lose what they
+// cover. Both travel in the unused alpha of the particle layer, a half float:
+// 128 steps of the one, 240 steps of 4.7 % of the other. The bits stay clear of
+// the patterns for denormal, infinite and invalid numbers.
+
+float kenshiDustPack(float through, float distance)
+{
+  const uint t = uint(saturate(through) * 127.0f + 0.5f);
+  const uint d = uint(clamp(log2(max(distance, 1.0f)) * 15.0f + 0.5f, 0.0f, 239.0f));
+  return f16tof32(1024u + t * 240u + d);
+}
+
+// x: the share of what is behind that shows through, y: distance.
+vec2 kenshiDustUnpack(float packed)
+{
+  const uint bits = f32tof16(packed);
+  if (bits < 1024u || bits > 31743u)
+    return vec2(1.0f, 0.0f);
+  const uint code = bits - 1024u;
+  return vec2(float(code / 240u) * (1.0f / 127.0f), exp2(float(code % 240u) * (1.0f / 15.0f)));
+}

@@ -35,6 +35,7 @@
 #include <map>
 
 namespace dxvk {
+  namespace ommcache { struct Record; }
   class DxvkContext;
   class DxvkDevice;
   class DxvkBarrierSet;
@@ -112,7 +113,7 @@ namespace dxvk {
       RTX_OPTION("rtx.opacityMicromap.building", bool, enableVertexAndTextureOperations, true, "Applies vertex and texture operations during baking.");
       RTX_OPTION("rtx.opacityMicromap.building", bool, allow2StateOpacityMicromaps, true, "Allows generation of two state Opacity Micromaps.");
       RTX_OPTION("rtx.opacityMicromap.building", bool, force2StateOpacityMicromaps, false, "Forces generation of two state Opacity Micromaps.");
-      RTX_OPTION("rtx.opacityMicromap.building", int, subdivisionLevel, 8, "Opacity Micromap subdivision level per triangle. ");
+      RTX_OPTION("rtx.opacityMicromap.building", int, subdivisionLevel, 7, "Opacity Micromap subdivision level per triangle. Each level takes four times the memory of the one below.");
       // Set to 0 as higher values cause bullet decals on a glass panels to miss parts in Portal RTX
       RTX_OPTION("rtx.opacityMicromap.building", float, decalsMinResolveTransparencyThreshold, 0.f, "Min resolve transparency threshold for decals.");
 
@@ -159,11 +160,13 @@ namespace dxvk {
         // 512 taps has been found to cause a timeout. Also if a micro triangle has much smaller resolution that the source texture, there's a higher chance
         // of the micro triangles covering both fully opaque and fully transparent texels, and being classified in unknown opaque state which eliminates Opacity Micromap
         // performance benefits. Therefore allowing for high taps baking scenarios has a diminishing return.
+        // The bake budget counts taps, so more of them take more frames, not longer ones. Leaves often stretch a whole texture over
+        // one triangle: at level 7 that is 17x17 texels per micro triangle for 2K and 33x33 for 4K. A lower cap makes all of them unknown.
         // FutureWork: perform a configuration optimization on host or GPU processing texture coordinates for each triangle to determine an appropriate Opacity Micromap resolution
         // per triangle. 
-        RTX_OPTION("rtx.opacityMicromap.building.conservativeEstimation", int, maxTexelTapsPerMicroTriangle, 64,
+        RTX_OPTION("rtx.opacityMicromap.building.conservativeEstimation", int, maxTexelTapsPerMicroTriangle, 1300,
                    "Max number of texel taps per micro triangle when Conservative Estimation is enabled.\n"
-                   "Set to 64 as a safer cap. 512 has been found to cause a timeout.\n"
+                   "A lower subdivision level needs a higher cap: 1300 covers a 4K texture stretched over one triangle at level 7.\n"
                    "Any micro triangles requiring more texel taps will be tagged as Opaque Unknown.");
         RTX_OPTION_ENV("rtx.opacityMicromap.building.conservativeEstimation", float, minValidOMMTrianglesInMeshPercentage, 0.75,
                    "RTX_OPACITY_MICROMAP_CONSERVATIVE_ESTIMATION_MIN_VALID_TRIANGLES_IN_MESH_PERCENTAGE",
@@ -193,6 +196,9 @@ namespace dxvk {
     // A shared binding owns its geometry remap and retains the original owner. Only that owner destroys
     // the VkMicromap; retirement accounts it once.
     Rc<DxvkOpacityMicromap> sharedMicromapOwner;
+    // For a packed map: the block of each unique triangle, or -1 - its state.
+    std::shared_ptr<const std::vector<int32_t>> slots;
+    uint32_t numBlocks = 0;
 
     explicit DxvkOpacityMicromap(DxvkDevice& device);
     ~DxvkOpacityMicromap();
@@ -563,7 +569,7 @@ namespace dxvk {
 
     void calculateRequiredVRamSize(uint32_t numTriangles, uint32_t numGeometryTriangles, uint16_t subdivisionLevel, VkOpacityMicromapFormatEXT ommFormat, VkIndexType triangleIndexType, VkDeviceSize& arrayBufferDeviceSize, VkDeviceSize& blasOmmBuffersDeviceSize);
     void prepareReuseData(const RtInstance& instance, OpacityMicromapCacheItem& item);
-    void saveBakedArray(Rc<DxvkContext> ctx, OpacityMicromapCacheItem& item, VkDeviceSize bytes);
+    OmmResult packBakedArray(Rc<DxvkContext> ctx, OpacityMicromapCacheItem& item, uint32_t numTriangles, uint32_t bytesPerTriangle, uint32_t bitsPerState);
     void collectBakedArrays();
     OmmResult getTextureFingerprint(Rc<DxvkContext> ctx, const TextureRef& texture, XXH64_hash_t& hash);
     void collectTextureFingerprints();
@@ -600,6 +606,8 @@ namespace dxvk {
       std::array<uint64_t, 2> key;
       VkDeviceSize bytes;
       uint32_t frame;
+      std::shared_ptr<ommcache::Record> record; // gets the packed content
+      bool queued = false; // the worker is reading the buffer
     };
     std::vector<PendingOmmReadback> m_ommReadbacks;
     VkDeviceSize m_ommReadbackBytes = 0;

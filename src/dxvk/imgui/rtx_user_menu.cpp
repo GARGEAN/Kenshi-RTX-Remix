@@ -38,6 +38,7 @@
 #include "rtx_render/rtx_global_volumetrics.h"
 #include "rtx_render/rtx_option_layer_gui.h"
 #include "rtx_render/rtx_scene_manager.h"
+#include "kenshi_view_distance.h"
 #include "../util/util_string.h"
 
 namespace ImGui {
@@ -222,6 +223,13 @@ namespace dxvk {
         if (ImGui::BeginTabItem("Graphics", nullptr, tab_item_flags)) {
           beginTabChild("##tab_child_graphics");
           showUserRenderingSettings(ctx, subItemWidth, subItemIndent);
+          endTabChild();
+          ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("Kenshi", nullptr, tab_item_flags)) {
+          beginTabChild("##tab_child_kenshi");
+          showUserKenshiSettings();
           endTabChild();
           ImGui::EndTabItem();
         }
@@ -636,6 +644,52 @@ namespace dxvk {
       }
     }
 
+    ImGui::Dummy(ImVec2(0.0f, 5.0f));
+  }
+
+  // What a player of Kenshi may want to change. Everything else is in the developer menu.
+  void ImGUI::showUserKenshiSettings() {
+    ImGui::TextWrapped("Settings for Kenshi. A longer view distance needs more video memory and some performance.");
+    ImGui::Dummy(ImVec2(0.0f, 5.0f));
+
+    ImGui::TextSeparator("View Distance Settings");
+    kenshi_menu::showViewDistance();
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::TextSeparator("Lighting Settings");
+    // Both need the game's own list of its lights.
+    ImGui::BeginDisabled(!KenshiOptions::kenshiLightList());
+    RemixGui::Checkbox("Fires Stay Lit by Day", &KenshiOptions::kenshiLightFiresByDayObject());
+    RemixGui::SetTooltipToLastWidgetOnHover(
+      "Campfires, cooking fires and torches keep their light by day. The game\n"
+      "turns it off from sunrise to sunset. Nothing in the game changes.");
+    RemixGui::Checkbox("Carried Lanterns Stay Lit by Day", &KenshiOptions::kenshiLightLampsByDayObject());
+    RemixGui::SetTooltipToLastWidgetOnHover(
+      "Lanterns on characters and pack animals keep their light by day. The game\n"
+      "turns it off from sunrise to sunset. Nothing in the game changes.");
+    ImGui::EndDisabled();
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::TextSeparator("Metal Settings");
+    RemixGui::Checkbox("Polished Metal on Weapons", &KenshiOptions::kenshiWeaponMetalObject());
+    RemixGui::SetTooltipToLastWidgetOnHover(
+      "Blades and metal fittings shine like metal. Rust, wood and leather stay\n"
+      "as they are. Weapons retextured by mods keep their look.");
+    RemixGui::Checkbox("Polished Metal on Armour and Skeletons", &KenshiOptions::kenshiArmourMetalObject());
+    RemixGui::SetTooltipToLastWidgetOnHover(
+      "Plates, chain mail, helmets, skeletons and robotic limbs shine like metal.\n"
+      "Paint, dyes, cloth, leather and rust stay as they are. Items retextured by mods keep their look.");
+    ImGui::BeginDisabled(!KenshiOptions::kenshiWeaponMetal() && !KenshiOptions::kenshiArmourMetal());
+    RemixGui::SliderFloat("Polish", &KenshiOptions::kenshiWeaponPolishObject(), 0.0f, 2.0f, "%.1f");
+    RemixGui::SetTooltipToLastWidgetOnHover("Low: dull, as in the game. High: smooth and shiny.");
+    ImGui::EndDisabled();
+
+    ImGui::Dummy(ImVec2(0.0f, 3.0f));
+    ImGui::TextSeparator("Memory Settings");
+    RemixGui::Checkbox("Keep Game Data in System Memory", &KenshiOptions::kenshiGameDataInSystemMemoryObject());
+    RemixGui::SetTooltipToLastWidgetOnHover(
+      "Frees video memory by using more RAM. Works best with more than 16 GB of RAM.");
+    ImGui::TextDisabled("Takes effect after Save Settings and a restart.");
     ImGui::Dummy(ImVec2(0.0f, 5.0f));
   }
 

@@ -1,0 +1,135 @@
+/*
+* Copyright (c) 2022-2023, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// The opacity of a cutout, evaluated while a ray is still travelling. Stopping
+// camera and bounce rays at every leaf, running the whole material and starting
+// a new ray behind it is expensive in a view full of plants, so the traversal
+// asks this first and carries on, as shadow rays do.
+//
+// It uses the same position, footprint and texture as the full material, and
+// answers only for plain cutouts. Everything else is left to the resolver, or
+// for shadow rays to handleVisibilityVertex.
+
+#include "rtx/concept/ray/ray.slangh"
+#include "rtx/concept/surface/surface.slangh"
+#include "rtx/concept/surface_material/surface_material.slangh"
+
+uint cutoutRayFlags()
+{
+  return cb.kenshiCutoutTraversal != 0u ? 0u : uint(RAY_FLAG_FORCE_OPAQUE);
+}
+
+// The pieces an opacity map leaves open, those on the outline of a leaf, are
+// taken for solid or see-through as the map says they mostly are, without looking
+// at the texture (RayFlagsForceOpacityMicromap2StateEXT). Only for rays that
+// spread out after a rough surface: in a direct shadow single pieces show up as
+// dots.
+uint coarseCutoutRayFlags(float spreadAngle)
+{
+  return cb.kenshiCoarseCutouts != 0u && spreadAngle > 0.05f ? 0x400u : 0u;
+}
+
+static const float cutoutUndecided = -1.0f;
+
+// 0 or 1, or cutoutUndecided where only the full material can tell.
+float cutoutOpacity(RayHitInfo rayHitInfo, vec3 origin, vec3 direction, float coneRadius, float spreadAngle)
+{
+  if (cb.kenshiCutoutTraversal == 0u || calculateMaterialType(rayHitInfo) != uint(surfaceMaterialTypeOpaque))
+  {
+    return cutoutUndecided;
+  }
+
+  const uint surfaceIndex = calculateSurfaceIndex(rayHitInfo);
+  Surface surface = surfaces[surfaceIndex];
+
+  if (surface.isFullyOpaque || !surface.isBlendingDisabled || surface.isDecal || surface.isParticle
+   || surface.isAnimatedWater || surface.isEye || surface.kenshiConstruction || surface.kenshiBloodMode != 0u
+   || surface.modulateVertexAlpha || uint(surface.alphaSource) != uint(D3D11ColorSource::Texture)
+   || uint(surface.texcoordGenerationMode) != uint(TexGenMode::None)
+   || surface.texcoordBufferIndex == BINDING_INDEX_INVALID)
+  {
+    return cutoutUndecided;
+  }
+
+  const OpaqueSurfaceMaterial material = opaqueSurfaceMaterialCreate(surfaceMaterials[surfaceIndex]);
+
+  if ((uint(material.flags) & (OPAQUE_SURFACE_MATERIAL_FLAG_USE_THIN_FILM_LAYER
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_IS_THIN_FILM_THICKNESS
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_HAS_DISPLACEMENT
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_TERRAIN_BLEND
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_CHARACTER_HEAD
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_CHARACTER_VEST
+                             | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_DUAL_TEXTURE_SET)) != 0u)
+  {
+    return cutoutUndecided;
+  }
+
+  const bool secondary = (uint(material.flags) & OPAQUE_SURFACE_MATERIAL_FLAG_USE_SECONDARY_TEXTURE_FOR_OPACITY) != 0u
+    && material.secondaryTextureIndex != BINDING_INDEX_INVALID;
+  const uint16_t textureIndex = secondary ? material.secondaryTextureIndex : material.albedoOpacityTextureIndex;
+
+  if (textureIndex == BINDING_INDEX_INVALID)
+  {
+    return cutoutUndecided;
+  }
+
+  // Only position, texture coordinates and footprint matter; stating the rest
+  // lets the compiler drop normals, motion and generated coordinates.
+  surface.isStatic = true;
+  surface.normalBufferIndex = BINDING_INDEX_INVALID;
+  surface.color0BufferIndex = BINDING_INDEX_INVALID;
+  surface.previousPositionBufferIndex = BINDING_INDEX_INVALID;
+  surface.texcoordGenerationMode = uint8_t(TexGenMode::None);
+
+  Ray ray;
+  ray.origin = origin;
+  ray.direction = direction;
+  ray.coneRadius = coneRadius;
+  ray.spreadAngle = spreadAngle;
+  ray.tMax = rayHitInfo.hitDistance;
+
+  const RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
+  const SurfaceInteraction surfaceInteraction = surfaceInteractionCreate<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+
+  vec4 texel = vec4(1.0f);
+  surfaceMaterialInteractionTextureReadHelper(textureIndex, material.samplerIndex, surfaceInteraction, texel);
+
+  float opacity = !secondary && surface.opacityTextureChannel < 4 ? texel[surface.opacityTextureChannel] : texel.a;
+  float unusedInfluence = 0.0f;
+  calcOpaqueSurfaceMaterialOpacity(vec3(0.0f), opacity, surface, opacity, unusedInfluence);
+
+  if (opacity <= cb.resolveTransparencyThreshold)
+  {
+    return 0.0f;
+  }
+
+  // Solid here, unless a clip plane or light passing through has a say.
+  return surface.isClipPlaneEnabled || material.subsurfaceMaterialIndex != SURFACE_INDEX_INVALID ? cutoutUndecided : 1.0f;
+}
+
+bool cutoutIsOpen(RayHitInfo rayHitInfo, vec3 origin, vec3 direction, float coneRadius, float spreadAngle)
+{
+  return cutoutOpacity(rayHitInfo, origin, direction, coneRadius, spreadAngle) == 0.0f;
+}

@@ -74,6 +74,11 @@ struct GeometryResolverState : IBasePayloadState
     set { _coneRadius = float16_t(newValue); }
   }
 
+  property float cutoutSpreadAngle
+  {
+    get { return cb.screenSpacePixelSpreadHalfAngle; }
+  }
+
   property float segmentHitDistance 
   {
     get { return _segmentHitDistance; }
@@ -167,6 +172,13 @@ struct GeometryResolverState : IBasePayloadState
       set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 9, newValue); }
   }
 
+  // See Surface::kenshiCutOpen
+  property bool isCutOpenSurface
+  {
+      get { return packedFlagGet(_encodedFlags, 1 << 10); }
+      set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 10, newValue); }
+  }
+
   // Misc packed properties
 
   // Note: Indicates portal space in which the surface was hit
@@ -255,6 +267,11 @@ struct GeometryPSRResolverState : IBasePayloadState
   {
     get { return _coneRadius; }
     set { _coneRadius = float16_t(newValue); }
+  }
+
+  property float cutoutSpreadAngle
+  {
+    get { return cb.screenSpacePixelSpreadHalfAngle; }
   }
 
   property float segmentHitDistance 
@@ -352,6 +369,13 @@ struct GeometryPSRResolverState : IBasePayloadState
   {
     get { return packedFlagGet(_encodedFlags, 1 << 10); }
     set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 10, newValue); }
+  }
+
+  // See Surface::kenshiCutOpen
+  property bool isCutOpenSurface
+  {
+    get { return packedFlagGet(_encodedFlags, 1 << 11); }
+    set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 11, newValue); }
   }
 
   property bool directionAltered

@@ -93,6 +93,8 @@ namespace dxvk {
     
     RtxContext(const Rc<DxvkDevice>& device);
     ~RtxContext();
+    enum class SceneStamp : uint32_t { Start, BeforeAccel, BeforePoints, BeforeTlas, AfterTlas, BeforeTrace, AfterTrace, Finish, Count };
+    void stampScene(SceneStamp stage);
 
     float getGpuIdleTimeSinceLastCall();
 
@@ -134,6 +136,8 @@ namespace dxvk {
       * \param [in] numLights: number of lights
       */
     void addLights(const Dx11LightDesc* pLights, const uint32_t numLights);
+    // See SceneManager::setKenshiLights.
+    void setKenshiLights(const std::vector<Dx11LightDesc>& lights, bool complete);
 
     void clearRenderTarget(const Rc<DxvkImageView>& imageView, VkImageAspectFlags clearAspects, VkClearValue clearValue);
     void clearImageView(const Rc<DxvkImageView>& imageView, VkOffset3D offset, VkExtent3D extent, VkImageAspectFlags aspect, VkClearValue value);
@@ -372,6 +376,8 @@ namespace dxvk {
     // live vertex/index snapshot references and are only valid for the frame
     // that recorded them; anything older is dropped, never submitted.
     uint32_t m_delayedRayTracedSkyFrameId = kInvalidFrameIndex;
+    struct SceneTimings;
+    std::unique_ptr<SceneTimings> m_sceneTimings;
 
 #ifdef REMIX_DEVELOPMENT
     void queryAvailableResourceAliasing();

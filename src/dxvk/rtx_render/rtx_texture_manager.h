@@ -52,6 +52,7 @@ namespace dxvk {
     // Variables needed for optimization
     std::atomic_uint16_t  m_idToTexture_count{ 0 };
     uint8_t*              m_cachedAssetMipcount{};
+    uint8_t*              m_cachedAssetMipBias{}; // levels below the 4096 texels feedback is reported for
     uint32_t              m_cachedAssetMipcount_length{ 0 };
     uint32_t*             m_cachedGpubuf{ 0 };
 
@@ -141,6 +142,11 @@ namespace dxvk {
     * \param [in] textureIndex Index of the texture in the resource table.
     */
     void keepTextureAlive(uint32_t textureIndex);
+
+    /**
+    * \brief The same as addTexture, for a texture whose index is known.
+    */
+    void useTexture(uint32_t textureIndex, uint16_t associatedFeedbackStamp, bool async = true);
     void markTerrainTexture(uint32_t textureIndex);
     void collectUnusedTerrainTextures(uint32_t protectionUs = 0);
 

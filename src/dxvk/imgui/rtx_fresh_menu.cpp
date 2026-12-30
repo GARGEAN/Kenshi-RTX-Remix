@@ -105,6 +105,7 @@ namespace dxvk {
           {IntegrateIndirectMode::ImportanceSampled, "Importance Sampled"},
           {IntegrateIndirectMode::ReSTIRGI, "ReSTIR GI"},
           {IntegrateIndirectMode::NeuralRadianceCache, "Neural Radiance Cache"},
+          {IntegrateIndirectMode::Sharc, "SHaRC"},
       } }
     };
 

@@ -44,6 +44,82 @@ namespace dxvk {
       "Leave off for normal gameplay. Detailed tools still require their individual controls.",
       args.onChangeCallback = &telemetryChanged);
 
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiDirectScene, true, RtxOptionFlags::NoSave,
+      "Draw the ground, plants, rocks, landmarks, grass and buildings from the installed game and mod files instead of capturing the game's own draws.\n"
+      "Shows them past the game's view distance and saves CPU time. Starts when the game first shows its world. Off is for comparing only and lasts until the next start.");
+    RTX_OPTION("rtx.dx11", int, kenshiViewDistance, 2,
+      "How far the direct scene reaches: 0 Low, 1 Medium, 2 High, 3 Ultra, 4 Custom. Custom uses the rtx.dx11.kenshiDirect...Range options and kenshiDirectMinimumPixels.\n"
+      "The others never show less than the game's own settings would.");
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiMeasureBare, false, RtxOptionFlags::NoSave,
+      "Used by the GPU measurement for its column \"No plants etc.\": leaves out plants, rocks and grass.");
+    // Built-in values of the ranges are those of High, so that Custom starts there.
+    RTX_OPTION("rtx.dx11", float, kenshiDirectVegetationRange, 35000.0f,
+      "Trees, bushes and other plants, in game units from the camera. 0 to 60000.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectRockRange, 60000.0f,
+      "Rocks and debris scattered over the ground, in game units from the camera. 0 to 300000.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectFeatureRange, 150000.0f,
+      "Terrain features: cliffs, arches, big rocks and ruins placed by hand. The whole map is about 295000 wide. 0 to 300000.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectBuildingRange, 20000.0f,
+      "Buildings and town walls, in game units from the camera. 0 leaves them to the game. 0 to 60000.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectGrassRange, 10000.0f,
+      "Grass, in game units from the camera. 3000 is the game's own reach at its highest setting. Where blades are only a few pixels high, fewer but larger ones stand in for them.\n"
+      "Density follows the game's Grass Density setting. 0 leaves grass to the game. 0 to 15000.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectGroundRange, 200000.0f,
+      "The ground itself, in game units from the camera, as detailed as the game's terrain settings ask for.\n"
+      "The game shows it up to ten times its View Distance setting. 0 leaves the ground to the game. 0 to 300000.");
+    RTX_OPTION("rtx.dx11", float, kenshiGroundShapeDistance, 2.0f,
+      "How far the ground keeps its detailed shape, as a multiple of the distance the game's terrain settings ask for.\n"
+      "Only for the ground of the direct scene. 1 to 4.");
+    RTX_OPTION("rtx.dx11", float, kenshiGroundDetailDistance, 1.0f,
+      "How far the ground keeps its detailed textures, as a multiple of the game's own distance. With distance the game fades it to one colour,\n"
+      "for most of the map between about 3500 and 15000 units. Applies to the game's own terrain as well. 1 to 10.");
+    RTX_OPTION("rtx.dx11", bool, kenshiDirectHideNative, true,
+      "Let the game skip the plants, rocks, landmarks and grass that the direct scene draws, instead of drawing them unseen.\n"
+      "Works in memory while the game runs. Game files, saves and mods are not touched.");
+    RTX_OPTION("rtx.dx11", bool, kenshiGameDataInSystemMemory, true,
+      "Frees video memory by keeping the game's own textures and meshes in RAM. With less than 20 GB of RAM only meshes are kept there.\n"
+      "Restart after changing it.");
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiDirectReuse, true, RtxOptionFlags::NoSave,
+      "Leave objects of the direct scene as they are while nothing about them changes, instead of submitting all of them again every frame. Saves CPU time.");
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiDirectIdentify, false, RtxOptionFlags::NoSave,
+      "Name the direct scene object in the middle of the screen, how far away it is and up to which distance the game itself shows it. Costs some CPU time.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCutoutTraversal, true,
+      "Test the see-through parts of leaves and other cutouts while a ray travels, instead of stopping at each one and starting a new ray behind it. Same picture, much less GPU time in vegetation.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectOffscreenPixels, 30.0f,
+      "Leave out objects of the direct scene that are out of view and would cover fewer output pixels than this. They stay while their shadow could reach the view. 0 keeps them all. 0 to 200.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectKeepDistance, 5000.0f,
+      "Never leave out anything of the direct scene up to this distance from the camera, in view or not, so that reflections and shadows nearby are complete. 0 to 50000.");
+    RTX_OPTION("rtx.dx11", bool, kenshiDirectLeaveOut, true,
+      "Take plants and rocks that are left out because they are out of view off the list of the ray tracing scene, instead of only hiding them there. Same picture, less video memory and GPU time.");
+    RTX_OPTION("rtx.dx11", bool, kenshiDirectTurning, true,
+      "V908: windmills and fans of the direct scene turn, with the wind of the region the camera is in.");
+    RTX_OPTION("rtx.dx11", bool, kenshiClosedRooms, true,
+      "V919: floors of a building that the game hides still keep sun and sky out of the rooms below, as in the game's own shadows. Only the camera does not see them.\n"
+      "Windows let light in, and what would stand in the rooms is left out. Only for buildings of the direct scene.");
+    RTX_OPTION("rtx.dx11", bool, kenshiDirectHills, true,
+      "Also take plants and rocks off that list that the ground hides completely from the camera, together with where their shadow falls. Only beyond rtx.dx11.kenshiDirectKeepDistance.");
+    RTX_OPTION("rtx.dx11", bool, kenshiCoarseLeafLight, true,
+      "Soft bounce light and the light in fog see the outlines of leaves, grass and other cutouts a little coarser, without looking at their textures. The camera, direct shadows and sharp reflections see the exact outline. Less GPU time in vegetation.");
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiMeasureGpu, false, RtxOptionFlags::NoSave,
+      "Measure the GPU time of every pass, with the settings in use and with some of them changed for a moment. Writes kenshi-gpu-breakdown.txt to the game folder and switches itself off.");
+    RTX_OPTION_FLAG("rtx.dx11", std::string, kenshiMeasureGpuTests,
+      "Low distance: rtx.dx11.kenshiViewDistance=0; "
+      "No plants etc.: rtx.dx11.kenshiMeasureBare=True; "
+      "Exact leaves: rtx.dx11.kenshiCoarseLeafLight=False; All out of view: rtx.dx11.kenshiDirectOffscreenPixels=0; Nothing off the list: rtx.dx11.kenshiDirectLeaveOut=False, rtx.dx11.kenshiDirectHills=False; Sky 2048: rtx.skyProbeSide=2048; "
+      "Simple fog: rtx.dx11.kenshiPhysicalFogVolumes=False; 1 hit: rtx.primaryRayMaxInteractions=1; No light reuse: rtx.di.enableSpatialReuse=False", RtxOptionFlags::NoSave,
+      "What the GPU measurement changes, one after the other: \"label: option=value, option=value; label: ...\".");
+    RTX_OPTION_FLAG("rtx.dx11", bool, kenshiLeaveOutBroken, false, RtxOptionFlags::NoSave,
+      "Used by the GPU measurement for its column \"Without broken\": leaves out the objects it found to have a broken shape. Off otherwise, so that they stay noticeable.");
+    RTX_OPTION("rtx.dx11", bool, kenshiSkyInParts, true,
+      "Draw only the part of the sky cube map the camera sees every frame, and one whole face of it in turn. Off draws all six faces every frame.");
+    RTX_OPTION("rtx.dx11", float, kenshiDirectMinimumPixels, 3.0f,
+      "Leave out objects that would cover fewer output pixels than this. Buildings are always kept. 0.5 to 50.");
+    RTX_OPTION("rtx.dx11", int, kenshiDirectMaxObjects, 400000,
+      "Upper limit for object parts in the scene. When a dense area needs more, the smallest on screen are left out, first those of which there are very many. What the game itself would show always stays. 1000 to 400000.");
+    RTX_OPTION("rtx.dx11", float, kenshiGrassRange, 0.0f,
+      "Hide the game's own grass beyond this distance from the camera to its patch, in game units. 0 keeps the game's range.\n"
+      "Only matters while grass is captured from the game: with the direct scene off, or its grass range at 0.");
+
     RTX_OPTION("rtx.dx11", bool, kenshiInstanceAntiCulling, true,
       "Keep nearby buildings and props available for off-screen shadows and lighting.\n"
       "Applies during gameplay. Off restores normal frustum culling for these objects.\n"
@@ -52,6 +128,7 @@ namespace dxvk {
 
     RTX_OPTION("rtx.dx11", float, kenshiInstanceAntiCullingRadius, 1000.0f,
       "Off-screen retention radius in game units, measured from the camera to the nearest point of each object's bounding box.\n"
+      "Never more than 1500 while the direct scene draws the buildings itself.\n"
       "Applies during gameplay. Outside this radius, normal frustum culling applies; visible distant objects remain eligible.\n"
       "Larger values retain more geometry and cost more performance. Supported range: 100 to 10000.");
 
@@ -87,6 +164,19 @@ namespace dxvk {
     RTX_OPTION("rtx.dx11", float, kenshiCharacterAntiCullingRadius, 1500.0f,
       "Character range (bodies, heads, clothing, armour, weapons). Skinned characters are expensive.\n"
       "Changes live. 0 leaves characters to native culling. Supported range: 0 to 10000.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiHideBehindHills, true,
+      "Leave out characters that hills hide completely from the camera. The game draws them all.\n"
+      "Only the ground counts as cover, never within 1000 units. Changes live.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiExactCharacterParts, true,
+      "Follow each part of a character by the game's own reference to it, instead of looking for the closest\n"
+      "part of the same kind near its last place. Parts without one are still looked for. Changes live.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiShortCharacterPath, true,
+      "Prepare a character part once and then only take its new pose, as long as the game sends the same shaders,\n"
+      "meshes, textures, values and states for it. Now and then such a part is also prepared in full and compared;\n"
+      "a difference switches this off until the next start. Changes live.");
 
     RTX_OPTION("rtx.dx11", float, kenshiGrassAntiCullingRadius, 800.0f,
       "Grass range. Grass pages are large and their shadows short.\n"
@@ -127,6 +217,26 @@ namespace dxvk {
 
     RTX_OPTION("rtx.dx11", uint32_t, kenshiLightMaxPerFrame, 64u,
       "Maximum lights harvested per frame. Kenshi submits only the light volumes that intersect the view, measured at 9 to 17; this is a guard against a pathological scene, not a tuning knob.");
+
+    // See d3d11_kenshi_lights.inl.
+    RTX_OPTION("rtx.dx11", bool, kenshiLightList, true,
+      "Take local lights from Kenshi's own list of its lights instead of the light volumes it draws.\n"
+      "The list has every light of the loaded world, on screen or not, and says which ones are on. Lights behind the camera keep lighting the scene, and a light that is switched off or gone disappears at once.\n"
+      "The game's memory is only read. If the lights the game draws ever disagree with the list, the drawn volumes are used again.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiLightListDistance, 0.0f,
+      "Farthest distance from the camera, in game units, for lights from Kenshi's own list. 10 units are 1 metre. 0: no limit, every light of the loaded world.");
+
+    RTX_OPTION("rtx.dx11", uint32_t, kenshiLightListMax, 4096u,
+      "Most lights taken from Kenshi's own list. With more, the nearest ones are used.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiLightFiresByDay, false,
+      "Keep campfires, cooking fires and torches lit by day. The game itself puts their light out from sunrise to sunset.\n"
+      "Only the path-traced light changes; nothing in the game does. Requires Kenshi's own light list.");
+
+    RTX_OPTION("rtx.dx11", bool, kenshiLightLampsByDay, false,
+      "Keep the lanterns that characters and pack animals carry lit by day. The game itself puts their light out from sunrise to sunset.\n"
+      "Only the path-traced light changes; nothing in the game does. Requires Kenshi's own light list.");
 
     // DX11_V849_KENSHI_LIGHT_PROFILES. Written by the Light Types panel; see
     // rtx_kenshi_light_profiles.h.
@@ -220,6 +330,14 @@ namespace dxvk {
       "Use Kenshi's own metal map instead of a flat metallic constant. The game writes its red channel into "
       "its G-buffer metal channel and shades with the same lerp(0.04, albedo, metal) split Remix uses, so this "
       "is a direct copy rather than an approximation. Without it nothing in the game reads as metal.");
+    RTX_OPTION("rtx.dx11", bool, kenshiWeaponMetal, true,
+      "Give weapons polished metal. The game has no metal maps for them, so blades and fittings look as dull as leather. They are made from each\n"
+      "weapon's own texture while the game runs. Rust, wood, cloth and leather stay as they are, and so do weapons retextured by mods.");
+    RTX_OPTION("rtx.dx11", bool, kenshiArmourMetal, true,
+      "The same for armour, helmets, chain shirts, prosthetic limbs and skeletons. What is dyed or painted, cloth, leather, cables and rust stay as they are, and so\n"
+      "does everything retextured by mods.");
+    RTX_OPTION("rtx.dx11", float, kenshiWeaponPolish, 1.0f,
+      "How polished the metal of weapons, armour, prosthetic limbs and skeletons is. 0 is the game's own look, 1 is polished, 2 is like new.");
     // A gain, not a blend: Kenshi's object gloss maps are bunched near zero (69% of storages_D_HI.dds
     // blocks below 0.12), so a multiply keeps matte surfaces matte while the glossy tail separates. The
     // cost is clipping past 1/multiplier; a gamma would avoid that but lifts the matte floor, making whole
@@ -350,6 +468,19 @@ namespace dxvk {
       "Brightness of Kenshi's billboard particles - dust, smoke, haze.\n"
       "Their light comes from the volumetric radiance cache rather than from the sun directly, so they do not track the sun and sky scalars and can read brighter than the game's raster does. This scales only those particles: no other geometry, decal or reflection is affected, so it can be trimmed against raster without disturbing anything else.");
 
+    RTX_OPTION("rtx.dx11", uint32_t, kenshiParticleLayers, 1,
+      "How overlapping dust, smoke and fire are blended.\n"
+      "1: every sprite counts and they are blended by distance as in the game, at a fraction of the cost.\n"
+      "0: as before V889. A ray stopped after 128 sprites, so dense dust flickered, its thin parts were too dark and its dense parts too bright.\n"
+      "2: like 1 with the colours of 0.");
+    RTX_OPTION("rtx.dx11", float, kenshiDustDefinition, 2.0f,
+      "How much shape puffs of dust and smoke have. 0 is the game's own low contrast. Higher values give them denser, brighter cores and thinner rims. 0 to 4.\n"
+      "Works with particle blending 1. Fire, sparks and nearly solid pieces stay as they are.");
+
+    RTX_OPTION("rtx.dx11", float, kenshiDustMinimumBrightness, 1.0f,
+      "How bright dust and smoke stay without any light on them. The game never makes them darker than a tenth of their colour; 1 is about that, 0 lets them turn black. 0 to 10.\n"
+      "Follows the exposure, so that it looks the same in every scene. Works with particle blending 1 and 2.");
+
     // Rain is a forward LDR additive pass in raster but HDR emission before Remix's tone mapper, so it
     // needs its own calibrated scale.
     RTX_OPTION("rtx.dx11", float, kenshiRainBrightness, 0.05f,
@@ -442,7 +573,7 @@ namespace dxvk {
       "Modes 1-7 are diagnostic and require rtx.dx11.kenshiWaterAdmit.");
 
     // The water vertex shader declares NORMAL and never reads it.
-    RTX_OPTION("rtx.dx11", bool, kenshiWaterFlatNormal, true,
+    RTX_OPTION("rtx.dx11", bool, kenshiWaterFlatNormal, false,
       "Shade Kenshi's water from its flat triangle normal instead of the normal stream in its vertex buffer.\n"
       "The water vertex shader declares a NORMAL input and never reads it - every normal the surface actually uses is built in the pixel shader from the ripple maps - so whatever the mesh carries in that stream is unconstrained. Sourced as a shading normal it makes a flat plane shade as though it were rough and grainy, whatever roughness is set.\n"
       "Only affects water, and only while rtx.useInputAssemblerNormals is on. Turn off to shade water from the mesh's own normals again.");
@@ -454,7 +585,7 @@ namespace dxvk {
       "They are ALPHA BLENDED, so Remix routes them through unordered transparency and they will differ from the grid in ways unrelated to that lattice. Requires rtx.dx11.kenshiWaterAdmit.");
 
     // Replace Kenshi's water grid with a generated clipmap.
-    RTX_OPTION("rtx.dx11", bool, kenshiWaterClipmap, false,
+    RTX_OPTION("rtx.dx11", bool, kenshiWaterClipmap, true,
       "Trace a generated clipmap in place of Kenshi's whole-map water grid.\n"
       "Remix packs ray-hit barycentrics into two 16-bit unorms, so every hit position quantizes at triangle-edge/65535. Kenshi's water grid has 5250-unit quads, which puts that step at about 0.1 units - a world-locked lattice that shadow and reflection ray origins inherit, and the reason water pixelates where terrain (30-unit triangles) does not. This substitutes a mesh with 128-unit quads near the camera, coarsening outward in six levels to the same 262144-unit reach, so the step is about 0.003 units where detail is visible and only relaxes where it cannot be seen.\n"
       "About 156k triangles, built once and cached; the instance follows the camera snapped to a 4096-unit grid so its BLAS is never rebuilt. Texture coordinates come from world position, so the surface does not slide as it moves. Requires rtx.dx11.kenshiWaterAdmit and has no effect with Near-Water Patches on.");

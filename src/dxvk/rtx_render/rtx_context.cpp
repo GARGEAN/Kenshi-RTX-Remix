@@ -1,6 +1,7 @@
 #include "../../util/util_kenshi_telemetry.h"
 #include "../../util/util_kenshi_weather.h"
 #include "../../util/util_kenshi_exposure.h"
+#include "../../util/util_kenshi_origin.h"
 /*
 * Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
 *
@@ -27,7 +28,11 @@
 #include <cassert>
 #include <chrono>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <thread>
+#include <unordered_set>
 
 #include "dxvk_device.h"
 #include "dxvk_gpu_query.h"
@@ -47,6 +52,10 @@
 #include "rtx_options.h"
 #include "rtx_kenshi_terrain_options.h"
 #include "rtx_kenshi_options.h"
+#include "rtx_kenshi_direct.h"
+#include "rtx_kenshi_scene.h"
+#include "rtx_kenshi_ranges.h"
+#include "rtx_sharc.h"
 #include "rtx_bindless_resource_manager.h"
 #include "rtx_opacity_micromap_manager.h"
 #include "rtx_asset_replacer.h"
@@ -68,6 +77,9 @@
 #include "rtx/pass/raytrace_args.h"
 #include "rtx/pass/volume_args.h"
 #include "rtx/pass/kenshi_heat_haze_depth.h"
+#include "rtx_kenshi_cpu.h"
+#include <map>
+#include <tlhelp32.h>
 #include "rtx/utility/debug_view_indices.h"
 #include "rtx/utility/gpu_printing.h"
 #include "rtx_nrd_settings.h"
@@ -85,6 +97,8 @@
 
 #include "rtx_imgui.h"
 #include "dxvk_scoped_annotation.h"
+#include "../dxvk_gpu_breakdown.h"
+#include "rtx_kenshi_scene.h"
 #include "imgui/dxvk_imgui.h"
 
 #include <cctype>
@@ -100,6 +114,7 @@
 
 // Destructor requires the struct definitions
 #include "rtx_sky.h"
+#include "rtx_kenshi_sky_faces.h"
 
 namespace dxvk {
 
@@ -372,6 +387,35 @@ namespace dxvk {
     // it carries no storage usage and cannot be written by the dispatch above.
     // The blit also absorbs the render-to-output resolution change under DLSS.
     blitImageHelper(this, m_kenshiHeatHazeDepth.image, gameDepthImage, VkFilter::VK_FILTER_NEAREST);
+  }
+
+#include "rtx_kenshi_objects.inl"
+#include "rtx_kenshi_cpu.inl"
+#include "rtx_kenshi_breakdown.inl"
+
+  // Sample the existing TerrainCPU capture on the graphics queue. Only one
+  // set can be outstanding. Poll without WAIT and skip samples when behind.
+  struct RtxContext::SceneTimings {
+    static constexpr uint32_t count=uint32_t(SceneStamp::Count);
+    Rc<DxvkGpuQuery> queries[count];
+    uint32_t frame=0, next=0, sent=0, batches=0, surfaces=0;
+    uint64_t capture=0;
+    float radius=0.f;
+    VkExtent3D extent{};
+    bool recording=false;
+  };
+
+  void RtxContext::stampScene(SceneStamp stage) {
+    auto* sample=m_sceneTimings.get();
+    if (!sample || !sample->recording) return;
+    if (sample->next!=uint32_t(stage)) {
+      sample->recording=false;
+      return;
+    }
+    auto& q=sample->queries[sample->next++];
+    if (!q.ptr()) q=m_device->createGpuQuery(VK_QUERY_TYPE_TIMESTAMP,0,0);
+    writeTimestamp(q);
+    if (stage==SceneStamp::Finish) sample->recording=false;
   }
 
   RtxContext::RtxContext(const Rc<DxvkDevice>& device)
@@ -1065,6 +1109,8 @@ namespace dxvk {
 
       m_execBarriers.recordCommands(m_cmd);
 
+      kenshi_breakdown::measurement.frame(*this, *m_device, getResourceManager().getTargetDimensions(), getResourceManager().getDownscaleDimensions());
+
       ScopedGpuProfileZone(this, "InjectRTX");
 
       // Signal Reflex rendering start
@@ -1077,6 +1123,48 @@ namespace dxvk {
       m_submitContainsInjectRtx = true;
       m_cachedReflexFrameId = cachedReflexFrameId;
 
+      if (terrain_profile::enabled()) {
+        if (!m_sceneTimings) m_sceneTimings=std::make_unique<SceneTimings>();
+        auto& sample=*m_sceneTimings;
+        sample.recording=false;
+        if (sample.next==SceneTimings::count && currentFrameId-sample.frame>=4u) {
+          uint64_t ticks[SceneTimings::count]={};
+          bool complete=true;
+          for (uint32_t i=0;i<SceneTimings::count;++i) {
+            DxvkQueryData data{};
+            const auto result=sample.queries[i]->getData(data);
+            if (result!=DxvkGpuQueryStatus::Available) {
+              if (result!=DxvkGpuQueryStatus::Pending) sample.next=0;
+              complete=false;
+              break;
+            }
+            ticks[i]=data.timestamp.time;
+          }
+          if (complete) {
+            sample.next=0;
+            if (std::is_sorted(std::begin(ticks),std::end(ticks))) {
+              const double period=m_device->adapter()->deviceProperties().limits.timestampPeriod;
+              auto ns=[&](uint32_t a,uint32_t b){return uint64_t(double(ticks[b]-ticks[a])*period);};
+              KENSHI_DIAGNOSTIC_INFO(str::format("[SceneGPU V877] capture=",sample.capture,
+                " frame=",sample.frame," radius=",sample.radius," sent=",sample.sent," batches=",sample.batches,
+                " surfaces=",sample.surfaces," render=",sample.extent.width,"x",sample.extent.height,
+                " sceneNs=",ns(0,1)," accelAndBuffersNs=",ns(1,2)," pointsNs=",ns(2,3),
+                " tlasNs=",ns(3,4)," setupNs=",ns(4,5)," traceNs=",ns(5,6),
+                " postNs=",ns(6,7)," injectNs=",ns(0,7)));
+            }
+          }
+        }
+        if (sample.next!=SceneTimings::count && (currentFrameId&15u)==0) {
+          sample.next=0;
+          sample.frame=currentFrameId;
+          sample.capture=terrain_profile::captureId;
+          // 0 capture or drop, -1 the user's own ranges
+          sample.radius=kenshi_direct::worker.requested ? float(kenshi_direct::worker.profileRadius) : 0.f;
+          sample.recording=true;
+          stampScene(SceneStamp::Start);
+        }
+      } else if (m_sceneTimings) m_sceneTimings.reset();
+
       // Update all the GPU buffers needed to describe the scene
       getSceneManager().prepareSceneData(this, m_execBarriers);
       
@@ -1084,6 +1172,13 @@ namespace dxvk {
       if (getSceneManager().getSurfaceBuffer() != nullptr) {
 
         VkExtent3D downscaledExtent = onInjectRtxFrameBegin(targetImage->info().extent);
+        if (m_sceneTimings && m_sceneTimings->recording) {
+          auto& sample=*m_sceneTimings;
+          sample.extent=downscaledExtent;
+          sample.sent=sample.radius!=0.f ? kenshi_scene::working.sent : 0;
+          sample.batches=sample.radius!=0.f ? kenshi_scene::working.batches : 0;
+          sample.surfaces=uint32_t(getSceneManager().getAccelManager().getSurfaceCount());
+        }
 
         Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
@@ -1122,7 +1217,9 @@ namespace dxvk {
         dispatchVolumetrics(rtOutput);
         
         // Path Tracing
+        stampScene(SceneStamp::BeforeTrace);
         dispatchPathTracing(rtOutput);
+        stampScene(SceneStamp::AfterTrace);
         if (materialProbeTicket) {
           const std::string prefix = str::format("materialProbe-", materialProbeTicket, "-");
           takeScreenshot(prefix + "albedo", rtOutput.m_primaryAlbedo.image);
@@ -1343,6 +1440,7 @@ namespace dxvk {
           blitImageHelper(this, srcImage, targetImage, VkFilter::VK_FILTER_NEAREST);
         }
 
+        stampScene(SceneStamp::Finish);
         // Log stats when an image is taken
         if (captureScreenImage) {
           getSceneManager().logStatistics();
@@ -1511,6 +1609,10 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     }
   }
 
+  void RtxContext::setKenshiLights(const std::vector<Dx11LightDesc>& lights, bool complete) {
+    getSceneManager().setKenshiLights(lights, complete);
+  }
+
   std::vector<uint8_t> RtxContext::snapshotTerrainNativeState() const {
     std::vector<uint8_t> bytes;
     auto append = [&bytes](const auto& value) {
@@ -1671,6 +1773,8 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
           KENSHI_DIAGNOSTIC_INFO("[RTX Sky][gate] unknown camera -> fell back to Main, so tryHandleSky will NOT treat it as sky");
         }
       }
+
+      if (drawCallState.kenshiCameraOnly) return;
 
       if (tryHandleSky(&params, &drawCallState) == TryHandleSkyResult::SkipSubmit) {
         if (skyGateLog) {
@@ -2441,6 +2545,16 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     constants.wboitDepthWeightTuning = RtxOptions::wboitDepthWeightTuning();
     constants.wboitEnabled = RtxOptions::wboitEnabled();
     constants.kenshiParticleLightIntensity = KenshiOptions::kenshiParticleLightIntensity();
+    constants.kenshiParticleLayers = KenshiOptions::kenshiParticleLayers();
+    constants.kenshiDustDefinition = std::clamp(KenshiOptions::kenshiDustDefinition(), 0.f, 4.f);
+    {
+      // The game multiplies the colour of dust by 0.1 at night, and its exposure doubles that. This is in linear
+      // light and before the tone curve.
+      const float exposure = kenshi_exposure::autoExposure.load(std::memory_order_relaxed);
+      constants.kenshiDustFloor = std::clamp(KenshiOptions::kenshiDustMinimumBrightness(), 0.f, 10.f) * 0.029f
+        / (exposure > 0.f ? exposure : kenshi_exposure::kRainReferenceExposure);
+    }
+    constants.kenshiGroundFade = 1.f / std::clamp(KenshiOptions::kenshiGroundDetailDistance(), 1.f, 10.f);
     // Basic_Coloured_Ambient_VP applies the sun-height scalar before its LDR
     // ONE/ONE blend. In PT the same source is HDR emission before tone mapping,
     // so the rain-only calibration is deliberately applied here, live per frame.
@@ -2477,6 +2591,9 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     // whenever it is drawn at all, so the true centre is metres away and the
     // wrong candidate is not close - a wide test, not a coin flip.
     constants.kenshiInteriorClipCount = 0u;
+    constants.kenshiCutoutTraversal = KenshiOptions::kenshiCutoutTraversal() ? 1u : 0u;
+    const auto* opacityMicromaps = getSceneManager().getOpacityMicromapManager();
+    constants.kenshiCoarseCutouts = KenshiOptions::kenshiCoarseLeafLight() && opacityMicromaps && opacityMicromaps->isActive() ? 1u : 0u;
     constants.kenshiInteriorClipDebugAll =
       (KenshiOptions::kenshiInteriorClip() && KenshiOptions::kenshiInteriorClipDebugAll()) ? 1u : 0u;
     if (KenshiOptions::kenshiInteriorClip()) {
@@ -2651,8 +2768,8 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
 
     // Note: shadow terminator image are allocated/freed based on this RtxOption
     constants.shadowTerminatorEnableOffset = RtxOptions::ShadowTerminator::enableOffset();
-    constants.shadowTerminatorMaxArea = std::max(0.f, RtxOptions::ShadowTerminator::maxArea() * RtxOptions::getMeterToWorldUnitScale() * RtxOptions::getMeterToWorldUnitScale());
-    constants.shadowTerminatorMaxLength = std::max(0.f, RtxOptions::ShadowTerminator::maxLength() * RtxOptions::getMeterToWorldUnitScale());
+    constants.shadowTerminatorAngle = std::clamp(RtxOptions::ShadowTerminator::maxAngle(), 0.f, 89.f) * 0.0174532925f;
+    constants.shadowTerminatorGroundAngle = std::clamp(RtxOptions::ShadowTerminator::maxAngleGround(), 0.f, 89.f) * 0.0174532925f;
 
     // Upload the constants to the GPU
     {
@@ -2846,6 +2963,11 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
       return;
     }
 
+    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::Sharc && !RtxSharc::checkIsSupported(m_device.ptr())) {
+      Logger::warn("[RTX] SHaRC is not supported. Switching indirect illumination mode to ReSTIR GI.");
+      RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI, RtxOptionLayer::getQualityLayer());
+    }
+
     // Update RtxOption selection if Neural Radiance Cache was selected but it's not supported
     if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache &&
         !NeuralRadianceCache::checkIsSupported(m_device.ptr())) {
@@ -2886,10 +3008,12 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
       m_common->metaPathtracerIntegrateIndirect().dispatch(this, rtOutput);
     }
 
-    // Integrate indirect - NEE Cache pass. This dispatch has no enable gate upstream, so it would run
-    // every frame even with rtx.neeCache.enable off (NeeCachePass::dispatch having returned early),
-    // integrating a cache that is never updated.
-    if (!KenshiOptions::kenshiGateNeeIntegration() || NeeCachePass::enable()) {
+    // Integrate indirect - NEE Cache pass. This dispatch has no enable gate upstream, so it
+    // would run every frame even with rtx.neeCache.enable off (NeeCachePass::dispatch having
+    // returned early), integrating a cache that is never updated. Only ReSTIR GI writes the
+    // primary indirect output itself; SHaRC needs this pass for it.
+    if (!KenshiOptions::kenshiGateNeeIntegration() || NeeCachePass::enable()
+     || RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::Sharc) {
       m_common->metaPathtracerIntegrateIndirect().dispatchNEE(this, rtOutput);
     }
   }
@@ -3784,6 +3908,9 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     }
   }
 
+  static bool s_skyProbeIsNew = false;
+  static kenshi_sky::Plan s_skyPlan;
+
   void RtxContext::initSkyProbe() {
     auto skyProbeImage = getResourceManager().getSkyProbe(this, m_skyColorFormat).image;
 
@@ -3791,6 +3918,7 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
       return;
 
     m_skyProbeImage = skyProbeImage;
+    s_skyProbeIsNew = true;
 
     // A newly allocated cube needs all six faces cleared on its first capture, even if no game clear
     // preceded allocation/recreation.
@@ -3960,6 +4088,7 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     Matrix4 patchWorldToView = worldToView;
     Matrix4 patchViewToProj = viewToProj;
     Vector3 patchCamPos = camPos;
+    bool mainCameraKnown = false;
 
     if (patchFirstMatrix) {
       const RtCamera& mainCamera =
@@ -3968,6 +4097,7 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
         patchWorldToView = mainCamera.getWorldToView();
         patchViewToProj = mainCamera.getViewToProjection();
         patchCamPos = mainCamera.getPosition();
+        mainCameraKnown = true;
       } else {
         ONCE(Logger::warn(
           "[RTX Sky] Main camera is not valid yet; falling back to the sky draw's own "
@@ -4025,6 +4155,22 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
 
     setViewports(1, &viewport, &scissor);
 
+    // What the camera sees is drawn every frame, the rest of the cube in turn.
+    const int32_t skySide = int32_t(skyProbeExt.width);
+    const kenshi_sky::Rects& skyParts = s_skyPlan.frame(m_device->getCurrentFrameId(), skySide,
+      std::exchange(s_skyProbeIsNew, false) || !mainCameraKnown || !KenshiOptions::kenshiSkyInParts(), [&] {
+        Matrix4 rotation = patchWorldToView;
+        rotation[3] = Vector4(0.f, 0.f, 0.f, 1.f);
+        Matrix4 cubeProj = patchViewToProj;
+        cubeProj[0][0] = 1.f;
+        cubeProj[1][1] = 1.f;
+        cubeProj[2][2] = 1.f;
+        cubeProj[2][3] = 1.f;
+        std::array<Matrix4, 6> faceClip;
+        for (uint32_t face = 0; face < 6; ++face) faceClip[face] = cubeProj * makeViewMatrixForCubePlane(face, Vector3(0.f, 0.f, 0.f));
+        return kenshi_sky::visibleParts(inverse(patchViewToProj * rotation), faceClip, skySide);
+      });
+
     // Go over sky probe views and rasterize to each plane.
     // NOTE: Ideally sky probe should be rendered in single pass using
     // multiple views, however this would require multiview support
@@ -4032,6 +4178,12 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
     // TODO: add multiview rendering in future.
     for (uint32_t plane = 0; plane < 6; plane++) {
       Rc<DxvkImageView>* skyRenderTarget = &m_skyProbeCubePlanes[plane];
+
+      const kenshi_sky::Rect& part = skyParts[plane];
+      if (part.empty()) continue;
+      scissor.offset = { part.x0, part.y0 };
+      scissor.extent = { uint32_t(part.x1 - part.x0), uint32_t(part.y1 - part.y0) };
+      setViewports(1, &viewport, &scissor);
 
       if (hasVertexStateCB) {
         if (drawCallState.usesVertexShader) {
@@ -4108,7 +4260,12 @@ void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targe
       bindRenderTargets(skyRt);
 
       if (m_skyClearDirty) {
+        if (part.full(skySide)) {
         DxvkContext::clearRenderTarget(*skyRenderTarget, VK_IMAGE_ASPECT_COLOR_BIT, m_skyClearValue);
+        } else {
+          DxvkContext::clearImageView(*skyRenderTarget, { part.x0, part.y0, 0 }, { scissor.extent.width, scissor.extent.height, 1u },
+            VK_IMAGE_ASPECT_COLOR_BIT, m_skyClearValue);
+        }
       }
 
       if (params.indexCount > 0) {

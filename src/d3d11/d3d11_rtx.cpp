@@ -53,12 +53,15 @@
 #include "../dxvk/rtx_render/rtx_matrix_helpers.h"
 #include "../dxvk/rtx_render/rtx_option_manager.h"
 #include "../dxvk/rtx_render/rtx_kenshi_options.h"
+#include "../dxvk/rtx_render/rtx_kenshi_direct.h"
 #include "../dxvk/rtx_render/rtx_kenshi_flicker_trace.h"
+#include "../dxvk/rtx_render/rtx_kenshi_cpu.h"
 #include "../dxvk/rtx_render/rtx_kenshi_terrain_options.h"
 #include "../dxvk/rtx_render/rtx_geometry_utils.h"
 #include "../dxvk/rtx_render/rtx_omm_cache.h"
 #include "rtx/pass/kenshi_blood_projection_indices.h"
 #include "../dxvk/rtx_render/rtx_kenshi_fog_volumes.h"
+#include "../dxvk/rtx_render/rtx_kenshi_light_list.h"
 #include "../util/util_filesys.h"
 
 #include <cstring>
@@ -72,6 +75,7 @@
 #include <vector>
 #include <set>
 #include <filesystem>
+#include <thread>
 #include <mutex>
 #include <optional>
 #include <cstdio>
@@ -89,6 +93,10 @@ namespace dxvk {
 
 
   #include "d3d11_kenshi_origin.inl"
+  #include "d3d11_kenshi_towns.inl"
+  #include "d3d11_kenshi_saves.inl"
+  #include "d3d11_kenshi_lights.inl"
+  #include "d3d11_kenshi_floors.inl"
   #include "d3d11_kenshi_camera_audit.inl"
 
   // Keep RTX header resolution in this TU, whose include order selects the live
@@ -100,6 +108,7 @@ namespace dxvk {
   // Native bounded culling owns the lifetime of parsed rigid instance draws.
   // TU state only: D3D11Rtx's layout must remain unchanged.
   static bool s_kenshiBoundedInstanceCulling = false;
+  static bool s_kenshiWorldShown = false; // the game has drawn its ground since the start
 
   struct KenshiPreparedInstanceBatch {
     D3D11Rtx* owner = nullptr;
@@ -111,10 +120,57 @@ namespace dxvk {
   static thread_local bool s_preparedTerrainCapturesFresh = true;
   static thread_local bool s_preparedTerrainAttributeDependenciesKnown = true;
 
+  // A camera worked out from a draw carries the rounding of that draw's own place, enough to shake what is right in
+  // front of the lens. The culling hook has seen the exact place of the same camera. The direction stays as it was
+  // worked out.
+  static void useGameCameraPlace(Matrix4& view, const Matrix4& world) {
+    double place[3];
+    for (uint32_t c = 0; c < 3; ++c)
+      place[c] = -(double(view[c][0]) * view[3][0] + double(view[c][1]) * view[3][1] + double(view[c][2]) * view[3][2]);
+    kenshi_cpu::camerasRead.fetch_add(1, std::memory_order_relaxed);
+    // Nothing beyond what rounding can explain: a different or older camera does not count.
+    const double limit = 5.e-7 * (length(world[3].xyz()) + std::sqrt(place[0] * place[0] + place[1] * place[1] + place[2] * place[2]) + 100.);
+    float exact[3];
+    if (!kenshi_culling::gameCameras.find(place, limit, exact)) return;
+    for (uint32_t r = 0; r < 3; ++r)
+      view[3][r] = float(-(double(view[0][r]) * exact[0] + double(view[1][r]) * exact[1] + double(view[2][r]) * exact[2]));
+    kenshi_cpu::camerasReplaced.fetch_add(1, std::memory_order_relaxed);
+    const double x = exact[0] - place[0], y = exact[1] - place[1], z = exact[2] - place[2];
+    kenshi_cpu::cameraShift.store(kenshi_cpu::cameraShift.load(std::memory_order_relaxed) + std::sqrt(x * x + y * y + z * z), std::memory_order_relaxed);
+  }
+
+  // Keeps the ground around the camera at hand for the culling hook. A thread of its own reads it.
+  static void followKenshiHills(bool wanted, const float* camera) {
+    kenshi_culling::runtimeHills.store(wanted, std::memory_order_relaxed);
+    static float x = std::numeric_limits<float>::infinity(), z = x;
+    static std::atomic<bool> reading { false };
+    constexpr float leave = 2304.0f; // a quarter of the way to the edge
+    if (!wanted || !camera || !std::isfinite(camera[0]) || !std::isfinite(camera[2])) return;
+    if ((std::abs(camera[0] - x) < leave && std::abs(camera[2] - z) < leave) || reading.load(std::memory_order_acquire)) return;
+    x = camera[0];
+    z = camera[2];
+    reading.store(true, std::memory_order_release);
+    try {
+      std::thread([path = std::filesystem::current_path() / "data/newland/land/fullmap.tif", atX = x, atZ = z] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (auto ground = kenshi_world::readHills(path, atX, atZ)) std::atomic_store(&kenshi_culling::hills, std::move(ground));
+        reading.store(false, std::memory_order_release);
+      }).detach();
+    } catch (const std::exception&) {
+      reading.store(false, std::memory_order_release);
+    }
+  }
+
   static void updateKenshiInstanceCullingSettings() {
-    RemixUpdateKenshiTerrainCulling(KenshiTerrainOptions::antiCulling(), KenshiTerrainOptions::antiCullingRadius());
+    // Ground behind the camera comes from the direct scene while that supplies it.
+    const auto& direct = kenshi_direct::front.supply;
+    RemixUpdateKenshiTerrainCulling(KenshiTerrainOptions::antiCulling() && !(direct && direct->ground), KenshiTerrainOptions::antiCullingRadius());
+    // Most of what a long radius brings then is drawn twice or too small to matter.
+    const float buildings = direct && direct->structures
+      ? std::min(KenshiOptions::kenshiInstanceAntiCullingRadius(), kenshi_culling::kBuildingRadiusDirect)
+      : KenshiOptions::kenshiInstanceAntiCullingRadius();
     if (s_kenshiBoundedInstanceCulling && kenshi_culling::setRuntimeSettings(
-        KenshiOptions::kenshiInstanceAntiCulling(), KenshiOptions::kenshiInstanceAntiCullingRadius(),
+        KenshiOptions::kenshiInstanceAntiCulling(), buildings,
         KenshiOptions::kenshiTerrainFeatureAntiCulling(), KenshiOptions::kenshiTerrainFeatureAntiCullingRadius())) {
       const float radius = kenshi_culling::runtimeRadius.load(std::memory_order_relaxed);
       const float featureRadius = kenshi_culling::runtimeFeatureRadius.load(std::memory_order_relaxed);
@@ -1277,6 +1333,16 @@ namespace dxvk {
     return 0;
   }
 
+  // Every object, clothing, character, creature and plant shader of the game
+  // samples its base colour from a resource with one of these exact names, which
+  // settles the albedo. The points below are for shaders without them: they
+  // compare storage formats, and mods often ship the colour uncompressed or
+  // without mipmaps. `diffuseMap2` and `base_map2` are other names.
+  static bool kenshiIsBaseColour(const D3D11CommonShader* commonPs, uint32_t slot) {
+    const std::string& name = getTextureResourceName(commonPs, slot);
+    return resourceNameIs(name, "diffuseMap") || resourceNameIs(name, "base_map");
+  }
+
   // Kenshi compiles one terrain pixel shader per subset of neighbouring biomes, and only the blendMap
   // channels a tile uses survive. The numbered diffuseMapsN arrays consume the active channels from
   // high to low (w,z,y,x); the unnumbered base set takes `1 - sum(active)`. Reflection cannot tell which
@@ -1451,6 +1517,13 @@ namespace dxvk {
   static std::vector<KenshiInteriorBoundsCache> s_interiorBoundsCache;
   static std::atomic<bool> s_interiorBoundsPending { false };
   static std::atomic<bool> s_interiorBoundsReady { false };
+  // An open building interior also cuts the landscape. Asked once per frame,
+  // since the game may skip every landscape draw that used to answer it.
+  static void noteInteriorForDirectScene() {
+    kenshi_direct::front.interiorClip = KenshiOptions::kenshiInteriorClip()
+      && s_interiorVolumeDraws.load(std::memory_order_relaxed) > 0u
+      && s_interiorBoundsReady.load(std::memory_order_acquire);
+  }
 
   // Shells captured this frame, awaiting placement. The mask draws come from the InteriorMask
   // compositor node, which runs before the scene passes, so the frame's camera is not known yet;
@@ -2585,11 +2658,15 @@ namespace dxvk {
     struct KenshiOgreSameFrameCamera {
       const D3D11Rtx* owner = nullptr;
       uint32_t frame = UINT32_MAX;
-      uint64_t appFrame = ~uint64_t(0);
       Matrix4 worldToView;
       Matrix4 viewToProjection;
     };
     KenshiOgreSameFrameCamera s_kenshiOgreSameFrameCamera;
+
+    // The number of the frame the game is drawing. Never compare the device's
+    // getCurrentFrameId() between two draws: the recording thread advances it,
+    // and when that lags, in the middle of a game frame.
+    uint32_t kenshiGameFrame() { return uint32_t(D3D11Rtx::GetReflexFrameId()); }
 
     // Per-draw result of the b0 recovery, read by SubmitDraw right after the ExtractTransforms call that
     // wrote it. `proven`: this shader's $Params holds exactly one 4x4 (a bare worldViewProj), and
@@ -2951,7 +3028,7 @@ namespace dxvk {
         KenshiOptions::kenshiTelemetry() ? "on" : "off", " but diagnostic files are ",
         kenshi_telemetry::fileOutputEnabled() ? "on" : "off", " until restart (read at launch)"));
 #endif
-    kenshi_executable::installBloodLimit(); native_camera_audit::install();
+    kenshi_executable::installBloodLimit(); native_camera_audit::install(); native_towns::initialize(); native_saves::initialize();
   }
 
   uint32_t D3D11Rtx::getAcceptedSceneDrawCount() const {
@@ -3377,11 +3454,17 @@ namespace dxvk {
 
     terrain_restore::demand(m_context, terrain_restore::Reason::Injection);
     const auto fogFrame = kenshi_fog::Store::get().capture(GetReflexFrameId());
+    noteInteriorForDirectScene();
+    if (kenshi_direct::front.requested)
+      m_context->EmitCs([direct = kenshi_direct::front](DxvkContext*) mutable {
+        kenshi_direct::worker = std::move(direct);
+      });
     m_context->EmitCs([compositeTarget, captureDebugImages, fogFrame, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
       kenshi_fog::Store::get().publish(fogFrame);
       if (captureDebugImages)
         RtxContext::triggerScreenshot(true);
       static_cast<RtxContext*>(ctx)->injectRTX(reflexFrameId, compositeTarget);
+      if (kenshi_direct::worker.requested) kenshi_direct::worker = {};
     });
 
     m_midFrameRtxInjected = true;
@@ -4050,7 +4133,7 @@ namespace dxvk {
 
     const bool capturesHomogeneousClip =
       commonVs->IsPositionCaptureHomogeneousClipSpace();
-    const uint32_t captureFrame = m_context->m_device->getCurrentFrameId();
+    const uint32_t captureFrame = kenshiGameFrame();
     const bool reuseKenshiOgreExactCamera = capturesHomogeneousClip
       && s_kenshiOgreSameFrameCamera.owner == this
       && s_kenshiOgreSameFrameCamera.frame == captureFrame
@@ -6380,8 +6463,14 @@ namespace dxvk {
       Matrix4 instMatrix;
       if (!readInstMatrix(sampleInstanceIndex(i), instMatrix))
         continue;
-      if (preparedBatch.submit && preparedBatch.submit(instMatrix))
-        continue;
+      if (preparedBatch.submit) {
+        if (terrain_profile::timedLane) {
+          const auto startTime=terrain_profile::now();
+          const bool hit=preparedBatch.submit(instMatrix);
+          terrain_profile::count(terrain_profile::BatchTime,terrain_profile::now()-startTime);
+          if (hit) { terrain_profile::count(terrain_profile::BatchHits); continue; }
+        } else if (preparedBatch.submit(instMatrix)) continue;
+      }
       SubmitDraw(indexed, count, start, base, &instMatrix);
     }
   }
@@ -6621,6 +6710,14 @@ namespace dxvk {
     }
   }
 
+  // The same answer as std::isfinite, which is a call into the C runtime here:
+  // finite means not all exponent bits are set.
+  static bool isFiniteBone(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+  }
+
   static bool isSkinningMatrix(const Matrix4& m) {
     if (std::abs(m[3][3] - 1.0f) > 0.05f)
       return false;
@@ -6629,7 +6726,7 @@ namespace dxvk {
 
     for (int row = 0; row < 4; ++row) {
       for (int col = 0; col < 4; ++col) {
-        if (!std::isfinite(m[row][col]))
+        if (!isFiniteBone(m[row][col]))
           return false;
       }
     }
@@ -6698,33 +6795,23 @@ namespace dxvk {
     uint32_t lastValid = 0;
     bool anyValid = false;
 
+    // Four numbers at a time. A matrix with an infinite one or none at all (all exponent bits set) is left
+    // out, as isSkinningMatrix does; the rest of that check is about the fourth row, which is set here.
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
     for (uint32_t bone = 0; bone < declaredBones; ++bone) {
-      float reg[3][4];
-      std::memcpy(reg,
-                  ptr + paletteOffset + size_t(bone) * kKenshiOgreBoneBytes,
-                  kKenshiOgreBoneBytes);
-
-      bool finite = true;
-      for (uint32_t r = 0; r < 3; ++r)
-        for (uint32_t c = 0; c < 4; ++c)
-          finite = finite && std::isfinite(reg[r][c]);
-      if (!finite)
+      const float* reg = reinterpret_cast<const float*>(ptr + paletteOffset + size_t(bone) * kKenshiOgreBoneBytes);
+      __m128 x = _mm_loadu_ps(reg), y = _mm_loadu_ps(reg + 4), z = _mm_loadu_ps(reg + 8), w = _mm_setr_ps(0.f, 0.f, 0.f, 1.f);
+      const auto broken = [&](__m128 v) { return _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v), exponent), exponent); };
+      if (_mm_movemask_epi8(_mm_or_si128(broken(x), _mm_or_si128(broken(y), broken(z)))) != 0)
         continue;
 
       // Element (row, col) == reg[row][col]; data[col] is column col.
-      Matrix4 m;
-      for (uint32_t col = 0; col < 4; ++col)
-        for (uint32_t row = 0; row < 3; ++row)
-          m[col][row] = reg[row][col];
-      m[0][3] = 0.0f;
-      m[1][3] = 0.0f;
-      m[2][3] = 0.0f;
-      m[3][3] = 1.0f;
-
-      if (!isSkinningMatrix(m))
-        continue;
-
-      bones[bone] = m;
+      _MM_TRANSPOSE4_PS(x, y, z, w);
+      Matrix4& m = bones[bone];
+      _mm_storeu_ps(m[0].data, x);
+      _mm_storeu_ps(m[1].data, y);
+      _mm_storeu_ps(m[2].data, z);
+      _mm_storeu_ps(m[3].data, w);
       anyValid = true;
       lastValid = bone;
       if (!isIdentityExact(m))
@@ -7789,7 +7876,7 @@ namespace dxvk {
       const auto it = camera_recipe::entries.find(cameraRecipeHash);
       if (projSlot == UINT32_MAX && s_refUpdateCount > 0
         && s_kenshiOgreSameFrameCamera.owner == this
-        && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId()
+        && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame()
         && it != camera_recipe::entries.end() && it->second.shape == cameraRecipeShape) {
         skipProjectionDiscovery = camera_recipe::provesCurrentCamera(it->second, m_context->m_state,
           s_kenshiOgreSameFrameCamera.viewToProjection * s_kenshiOgreSameFrameCamera.worldToView);
@@ -7800,7 +7887,7 @@ namespace dxvk {
       if (!skipProjectionDiscovery && KenshiOptions::kenshiCpuCameraBeforeDiscovery()
        && projSlot == UINT32_MAX && s_refUpdateCount > 0
        && s_kenshiOgreSameFrameCamera.owner == this
-       && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId()) {
+       && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame()) {
         const D3D11CommonShader* proofVs = m_context->m_state.vs.shader != nullptr
           ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
         const KenshiOgreLayoutRead proofRead(kenshiOgreReflectionLayoutsEnabled() ? proofVs : nullptr);
@@ -8314,7 +8401,7 @@ namespace dxvk {
           // tolerance applies, and a draw that matches none of them runs the search below unchanged.
           if (KenshiOptions::kenshiCpuFrameCameraReuse()
            && s_kenshiOgreSameFrameCamera.owner == this
-           && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId()
+           && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame()
            && !(s_refUpdateCount == 0u && s_kenshiOgreCameraDisagreements >= 8u)) {
             const Matrix4 frameCombined =
               s_kenshiOgreSameFrameCamera.viewToProjection * s_kenshiOgreSameFrameCamera.worldToView;
@@ -8380,7 +8467,7 @@ namespace dxvk {
                   terrain_profile::count(terrain_profile::OgreRecovered);
                   if (b0Layout.worldMatrixOffset == SIZE_MAX) {
                     s_kenshiOgreIdentityWorldProof.owner = this;
-                    s_kenshiOgreIdentityWorldProof.frame = m_context->m_device->getCurrentFrameId();
+                    s_kenshiOgreIdentityWorldProof.frame = kenshiGameFrame();
                     s_kenshiOgreIdentityWorldProof.proven = true;
                   }
                   transforms.objectToWorld = world;
@@ -8395,7 +8482,6 @@ namespace dxvk {
                   // The camera is already this frame's; a layout that may establish it re-confirms it.
                   if (b0Layout.worldMatrixOffset != SIZE_MAX || b0Layout.identityWorldProven) {
                     ++s_refUpdateCount;
-                    s_kenshiOgreSameFrameCamera.appFrame = GetReflexFrameId();
                   }
                   viewCacheHit = true;
                   kenshiOgreCameraRecovered = true;
@@ -8561,13 +8647,18 @@ namespace dxvk {
 
                     candidateCount.viable = true;
                     terrain_profile::count(terrain_profile::OgreViable);
-                    // A recovered camera must be THE camera, not merely a plausible one. The gates above test the
-                    // factorization in isolation and cannot tell the main camera from a second, equally well-formed one;
-                    // admitting both composites two viewpoints into one image. So once a camera has been recovered this
-                    // frame, later recoveries must match it or be refused (a refused draw keeps the viewport fallback).
-                    // The first recovery is governed by the gates above, which is why auxiliary render targets are
-                    // rejected earlier and singleSceneViewport is required.
-                    const uint32_t b0Frame = m_context->m_device->getCurrentFrameId();
+                    useGameCameraPlace(view, world);
+                    // A recovered camera must be THE camera, not merely a
+                    // plausible one. The gates above test the factorization in
+                    // isolation and cannot tell the main camera from a second,
+                    // equally well-formed one; admitting both composites two
+                    // viewpoints into one image. So once a camera has been
+                    // recovered this frame, later recoveries must match it or be
+                    // refused (a refused draw keeps the viewport fallback). The
+                    // first recovery is governed by the gates above, which is why
+                    // auxiliary render targets are rejected earlier and
+                    // singleSceneViewport is required.
+                    const uint32_t b0Frame = kenshiGameFrame();
                     // Only a layout with no world matrix to factor can prove identity; for any other layout `world` was
                     // divided out before the decomposition, so agreement says nothing about it.
                     const bool identityWorldLayout =
@@ -8672,9 +8763,7 @@ namespace dxvk {
                       ++s_refUpdateCount;
 
                       s_kenshiOgreSameFrameCamera.owner = this;
-                      s_kenshiOgreSameFrameCamera.appFrame = GetReflexFrameId();
-                      s_kenshiOgreSameFrameCamera.frame =
-                        m_context->m_device->getCurrentFrameId();
+                      s_kenshiOgreSameFrameCamera.frame = b0Frame;
                       s_kenshiOgreSameFrameCamera.worldToView = view;
                       s_kenshiOgreSameFrameCamera.viewToProjection = projection;
                     } else {
@@ -11009,8 +11098,11 @@ namespace dxvk {
         if (boundRTImages[rt] == srvImage) { isCurrentRT = true; break; }
       }
 
+      const bool isBaseColour = kenshiIsBaseColour(commonPs, slot)
+        && !isCurrentRT && !multisampledView && materialViewDimension;
+
       // Skip tiny dummy textures (1x1 default white/black).
-      if (imgInfo.extent.width <= 2 && imgInfo.extent.height <= 2)
+      if (!isBaseColour && imgInfo.extent.width <= 2 && imgInfo.extent.height <= 2)
         continue;
 
       // Check if texture dimensions match current render target (likely GBuffer/intermediate).
@@ -11047,7 +11139,7 @@ namespace dxvk {
         && kenshiWaterColourSlot(commonPs) == slot;
       const bool rejectMaterialCandidate = !hasKenshiWaterUvContract
         && (rejectUnprovenGeometryHash
-        || (!clearAlbedo && (rejectTextureBrowserCandidate
+        || (!clearAlbedo && !isBaseColour && (rejectTextureBrowserCandidate
         || likelyIntermediate
         || !albedoFormat
         || dataOrSceneFormat)));
@@ -11055,6 +11147,7 @@ namespace dxvk {
       int score = 0;
       // Named contract beats every heuristic; otherwise the water normal map outscores the colour map.
       if (hasKenshiWaterUvContract) score += 64;
+      if (isBaseColour)             score += 128; // More than all of the below together.
       if (colorBc)                  score += 14;  // Color BC = strong material signal.
       else if (bc)                  score -= 10;  // BC4/BC5/BC6 are masks/normals/HDR, not albedo.
       if (strongAlbedoFormat)       score += 8;
@@ -12041,11 +12134,10 @@ namespace dxvk {
           // stores made the wetness gate flip between frames. See publishWetness in
           // d3d11_terrain_dependencies.inl.
           terrain_dependencies::publishWetness(
-            kenshiWetness[0], kenshiWaterHeight[0],
-            m_context->m_device->getCurrentFrameId());
+            kenshiWetness[0], kenshiWaterHeight[0], kenshiGameFrame());
           // DX11_V829: the terrain absorbance that rides with it.
           terrain_dependencies::publishAbsorbance(
-            ps.constantBuffers[0], commonPs, m_context->m_device->getCurrentFrameId());
+            ps.constantBuffers[0], commonPs, kenshiGameFrame());
 
           // DX11_V544: log the GLOBAL value once per change, not once per
           // shader per change. V541's per-subject form was right for finding the
@@ -12631,6 +12723,7 @@ namespace dxvk {
 
   #include "d3d11_prepared_terrain.inl"
   #include "d3d11_vram_census.inl"
+  #include "d3d11_kenshi_parts.inl"
 
   bool material_reuse::sameOutput(const LegacyMaterialData& a, const LegacyMaterialData& b) {
     auto output = [](const LegacyMaterialData& m) {
@@ -12666,6 +12759,8 @@ namespace dxvk {
                              UINT replayFirstInstance,
                              UINT replayInstanceCount,
                              bool requireExactPositionCapture) {
+    const auto cpuShader = [this] { return m_context->m_state.vs.shader != nullptr ? m_context->m_state.vs.shader->GetCommonShader()->GetName() : std::string("none"); };
+    kenshi_cpu::DrawTimer cpuTimer(m_context->m_state.vs.shader.ptr(), cpuShader);
     const auto materialProbeEmit = [this](auto command) { m_context->EmitCs(std::move(command)); };
     if (material_probe_front::armed && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
       material_probe_front::beginDraw(materialProbeEmit);
@@ -12679,6 +12774,22 @@ namespace dxvk {
       kenshi_origin::Snapshot origin;
       native_origin::read(origin);
       if (!kenshi_origin::finite(origin)) origin = {};
+      if (!native_origin::published || native_origin::publisher!=this) {
+        const int radius=terrain_profile::comparison.radius();
+        kenshi_direct::front.profileRadius=radius;
+        // Not before the game has drawn its ground once: menus and the editor of a new game have none.
+        kenshi_direct::front.begin((radius==-1 ? KenshiOptions::kenshiDirectScene() : radius>=0) && s_kenshiWorldShown && RtxOptions::enableRaytracing()
+          && !m_userSafeCaptureBaseline, m_context->m_device.ptr(), KenshiOptions::kenshiDirectHideNative());
+        // The value this frame was culled with: it is set at the end of a frame.
+        kenshi_direct::front.around = s_kenshiBoundedInstanceCulling ? kenshi_culling::runtimeRadius.load(std::memory_order_relaxed) : 0.f;
+        if (kenshi_direct::front.requested) kenshi_direct::front.floors = native_floors::read(origin.origin.data());
+        kenshi_culling::readOrigin.store([](float* out) {
+          kenshi_origin::Snapshot now;
+          if (!native_origin::read(now) || !kenshi_origin::finite(now)) return false;
+          std::copy(now.origin.begin(), now.origin.end(), out);
+          return true;
+        }, std::memory_order_relaxed);
+      }
       if (native_origin::publisher != this || !native_origin::published || !(origin == native_origin::lastPublished)) {
         native_origin::publisher = this;
         native_origin::published = true;
@@ -12691,6 +12802,580 @@ namespace dxvk {
     // Only verified ordinary terrain may carry pending native restoration.
     const auto* telemetryVs = m_context->m_state.vs.shader != nullptr
       ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
+    // Shared with the ordinary terrain path. Only a new regional material
+    // needs this work on a suppressed feature. No vertex or index capture.
+    const auto fillTerrain = [this](DrawCallState& dcs) {
+    // Bind one detail layer of the terrain's diffuseMaps array as the
+    // material's secondary texture, with the transform from the overlay
+    // coordinate to that layer's tiled detail coordinate; the RT material
+    // multiplies the colour map by it, as the game's pixel shader does. The
+    // layer stack is a Texture2DArray, so a single-slice view is created per
+    // slice and cached (getImageHash() mixes in the layer index).
+    {
+      const D3D11CommonShader* terrainPs =
+        m_context->m_state.ps.shader != nullptr
+          ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
+      if (terrainPs != nullptr && !dcs.materialData.useSecondaryTextureForOpacity) {
+        // Not kInvalidResourceSlot: that constant is 0 and `diffuseMaps` is bound at t0 in every terrain
+        // shader, so 0 cannot mean "not found" (and a dual-set shader's `diffuseMaps1` at t6 must not
+        // overwrite the real stack).
+        static constexpr uint32_t kNoSlot = UINT32_MAX;
+        const auto& terrainSlots = getTextureResourceProfile(terrainPs).terrainSlots();
+        const uint32_t layerStackSlot = terrainSlots.diffuse;
+        const uint32_t normalStackSlot = terrainSlots.normal;
+        const bool declaresOverlay = terrainSlots.declaresOverlay;
+
+        // Both names together are the terrain contract; `diffuseMaps` alone
+        // would also match a shader that merely reuses the name.
+        // usesTexture(), not a slot comparison: colorTextureSlot uses 0 as its
+        // invalid value too, so a legitimate albedo at t0 would read as absent.
+        if (layerStackSlot != kNoSlot && declaresOverlay
+         && dcs.materialData.usesTexture()) {
+          D3D11ShaderResourceView* layerSrv =
+            m_context->m_state.ps.shaderResources.views[layerStackSlot].ptr();
+          const Rc<DxvkImageView> layerArrayView =
+            layerSrv != nullptr ? layerSrv->GetImageView() : nullptr;
+          D3D11ShaderResourceView* normalSrv =
+            normalStackSlot != kNoSlot
+              ? m_context->m_state.ps.shaderResources.views[normalStackSlot].ptr()
+              : nullptr;
+          const Rc<DxvkImageView> normalArrayView =
+            normalSrv != nullptr ? normalSrv->GetImageView() : nullptr;
+
+          if (layerArrayView != nullptr
+           && layerArrayView->image() != nullptr
+           && layerArrayView->image()->info().numLayers > 1u) {
+            const Rc<DxvkImageView> sliceView =
+              getArraySliceView(m_context->m_device.ptr(), layerArrayView, 0u);
+
+            // scalesB.xy is layer 0's tiling, and overlayData is the
+            // object-space rect the overlay coordinate spans; both are read by
+            // reflected NAME, so a shader with a different constant layout
+            // simply fails the lookup rather than reading another field.
+            float scalesB[4] = {};
+            float overlayData[4] = {};
+            const bool haveScales = readNamedConstant(
+              m_context->m_state.ps.constantBuffers[0], terrainPs, "scalesB", scalesB, 4u);
+            const D3D11CommonShader* terrainVs =
+              m_context->m_state.vs.shader != nullptr
+                ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
+            const bool haveRect = readNamedConstant(
+              m_context->m_state.vs.constantBuffers[0], terrainVs, "overlayData", overlayData, 4u);
+
+            const float rectSizeX = overlayData[2] - overlayData[0];
+            const float rectSizeZ = overlayData[3] - overlayData[1];
+
+            // The whole layer stack, plus the splat map that weighs it and the constants that blend it. Layer
+            // order follows the pixel shader: 0 and 3 are the overlay-weighted ground pair, 1 and 2 the
+            // slope-banded layers (2 is the cliff), 4 and 5 the remaining overlay-weighted layers.
+            float scalesA[4] = {};
+            float scalesC[4] = {};
+            float slopeMin[4] = {};
+            float slopeMax[4] = {};
+            float slopeBlend[4] = {};
+            float overlayMult[4] = {};
+            float textureFade[4] = {};
+            float brightnessFix[4] = {};
+            const auto& psCb = m_context->m_state.ps.constantBuffers[0];
+            const bool haveBlendConstants =
+                 readNamedConstant(psCb, terrainPs, "scalesA", scalesA, 4u)
+              && readNamedConstant(psCb, terrainPs, "scalesC", scalesC, 4u)
+              && readNamedConstant(psCb, terrainPs, "slopeMin", slopeMin, 4u)
+              && readNamedConstant(psCb, terrainPs, "slopeMax", slopeMax, 4u)
+              && readNamedConstant(psCb, terrainPs, "slopeBlend", slopeBlend, 4u)
+              && readNamedConstant(psCb, terrainPs, "overlayMult", overlayMult, 4u)
+              && readNamedConstant(psCb, terrainPs, "brightnessFix", brightnessFix, 4u);
+            const bool haveTextureFade = readNamedConstant(
+              psCb, terrainPs, "textureFade", textureFade, 4u);
+
+            const uint32_t overlaySlot = terrainSlots.overlay;
+            D3D11ShaderResourceView* overlaySrv =
+              overlaySlot != kNoSlot
+                ? m_context->m_state.ps.shaderResources.views[overlaySlot].ptr()
+                : nullptr;
+            const Rc<DxvkImageView> overlayView =
+              overlaySrv != nullptr ? overlaySrv->GetImageView() : nullptr;
+
+            if (sliceView != nullptr && haveScales && haveRect
+             && haveBlendConstants && overlayView != nullptr
+             && std::abs(rectSizeX) > 1.0f && std::abs(rectSizeZ) > 1.0f
+             && scalesB[0] != 0.0f && scalesB[1] != 0.0f) {
+              // objectPos.xz = uv * rectSize + rectMin, then the vertex shader's
+              // own 1/5000; each layer then applies its own scale on top.
+              static constexpr float kKenshiDetailUvScale = 0.0002f;
+              dcs.materialData.kenshiTerrainBlend =
+                terrainVs != nullptr && terrainVs->GetKenshiProjection() == 3u ? 2u : 1u;
+              // Retain colourMap's native sampler in slot 0: regional map UVs can leave [0,1] on rocks and must
+              // clamp, not repeat. Terrain owns slot 1 for its separately tiled detail layers.
+              dcs.materialData.samplers[1] = dcs.materialData.samplers[0];
+              uint32_t detailSamplerSlot = layerStackSlot;
+              if (terrainPs->GetSampledSamplerSlot(layerStackSlot, detailSamplerSlot)
+               && detailSamplerSlot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+                D3D11SamplerState* detailSampler =
+                  m_context->m_state.ps.samplers[detailSamplerSlot];
+                if (detailSampler != nullptr)
+                  dcs.materialData.samplers[1] = detailSampler->GetDXVKSampler();
+              }
+              dcs.materialData.kenshiTerrainDetailScale = Vector2(
+                rectSizeX * kKenshiDetailUvScale,
+                rectSizeZ * kKenshiDetailUvScale);
+              dcs.materialData.kenshiTerrainDetailOffset = Vector2(
+                overlayData[0] * kKenshiDetailUvScale,
+                overlayData[1] * kKenshiDetailUvScale);
+
+              // Layer -> tiling pair, straight from the sample instructions.
+              const float layerScales[6][2] = {
+                { scalesB[0], scalesB[1] },  // 0 ground base
+                { scalesA[0], scalesA[1] },  // 1 slope band x
+                { scalesA[2], scalesA[3] },  // 2 cliff, slope band y
+                { scalesB[2], scalesB[3] },  // 3 overlay max(x,y)
+                { scalesC[0], scalesC[1] },  // 4 overlay z
+                { scalesC[2], scalesC[3] },  // 5 overlay w
+              };
+              std::array<TextureRef, LegacyMaterialData::kKenshiTerrainLayerCount>
+                terrainNormalSlices = {};
+              for (uint32_t layer = 0; layer < 6u; ++layer) {
+                dcs.materialData.kenshiTerrainLayers[layer] =
+                  TextureRef(getArraySliceView(
+                    m_context->m_device.ptr(), layerArrayView, layer));
+                if (normalArrayView != nullptr
+                 && normalArrayView->image() != nullptr
+                 && normalArrayView->image()->info().numLayers >= 6u) {
+                  terrainNormalSlices[layer] =
+                    TextureRef(getArraySliceView(
+                      m_context->m_device.ptr(), normalArrayView, layer));
+                }
+                dcs.materialData.kenshiTerrainLayerScales[layer] =
+                  Vector2(layerScales[layer][0], layerScales[layer][1]);
+              }
+              dcs.materialData.kenshiTerrainOverlay = TextureRef(overlayView);
+              dcs.materialData.kenshiTerrainSlopeMin =
+                Vector4(slopeMin[0], slopeMin[1], slopeMin[2], slopeMin[3]);
+              dcs.materialData.kenshiTerrainSlopeMax =
+                Vector4(slopeMax[0], slopeMax[1], slopeMax[2], slopeMax[3]);
+              dcs.materialData.kenshiTerrainSlopeBlend =
+                Vector4(slopeBlend[0], slopeBlend[1], slopeBlend[2], slopeBlend[3]);
+              dcs.materialData.kenshiTerrainOverlayMult =
+                Vector4(overlayMult[0], overlayMult[1], overlayMult[2], overlayMult[3]);
+              dcs.materialData.kenshiTerrainBrightnessFix = brightnessFix[0];
+              const Vector4 terrainTextureFade = haveTextureFade
+                ? Vector4(textureFade[0], textureFade[1], textureFade[2], textureFade[3])
+                : Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+              // The cliff layer's second coordinate is the vertex shader's
+              // height term, 1 - texturePos.y * 0.0002, and the two terrain
+              // families do not agree on what texture space is. The ground
+              // tiles against OBJECT position, so texturePos = hit - o2wT. The
+              // terrain-blended rock family tiles against world position plus
+              // its own `worldOffset`, so texturePos = hit + worldOffset.
+              // Both are `hit + delta`, and the shader wants -delta.
+              float familyWorldOffset[4] = {};
+              const bool haveWorldOffset = readNamedConstant(
+                m_context->m_state.vs.constantBuffers[0], terrainVs,
+                "worldOffset", familyWorldOffset, 3u);
+              // Same name and byte offset (144) in both terrain vertex shaders, so one reflected lookup covers both.
+              float familyDistortion0[4] = {};
+              if (readNamedConstant(
+                    m_context->m_state.vs.constantBuffers[0], terrainVs,
+                    "distortion0", familyDistortion0, 4u)) {
+                dcs.materialData.kenshiTerrainHeightWarp =
+                  Vector2(familyDistortion0[0], familyDistortion0[1]);
+              }
+              float familyDistortion1[4] = {};
+              const bool haveDistortion1 = readNamedConstant(
+                m_context->m_state.vs.constantBuffers[0], terrainVs,
+                "distortion1", familyDistortion1, 4u);
+              dcs.materialData.kenshiTerrainHeightOffset = haveWorldOffset
+                ? -familyWorldOffset[1]
+                : dcs.transformData.objectToWorld[3][1];
+              SceneManager::registerKenshiTerrainNormals(
+                dcs.materialData, terrainNormalSlices, terrainTextureFade);
+
+              // Capture the neighbouring biome sets. Additive: on any shortfall the channel mask stays 0 and the
+              // material behaves as a single-set one. No "defer this draw" path is needed - the terrain record is
+              // content-addressed with the mask in its identity, so a tile whose blendMap was not yet bound
+              // registers the hard-boundary set and moves to the blended one once the texture arrives.
+              if (KenshiTerrainOptions::biomeBlend()) {
+                const uint32_t blendChannelMask =
+                  kenshiTerrainBlendChannelMask(terrainPs);
+                uint32_t additionalSetCount = 0u;
+                for (uint32_t bits = blendChannelMask; bits != 0u; bits >>= 1u)
+                  additionalSetCount += bits & 1u;
+
+                const uint32_t blendMapSlot = blendChannelMask != 0u ? terrainSlots.blend : kNoSlot;
+                std::array<uint32_t,
+                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
+                  setStackSlots = { kNoSlot, kNoSlot, kNoSlot };
+                std::array<uint32_t,
+                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
+                  setNormalSlots = { kNoSlot, kNoSlot, kNoSlot };
+                if (blendChannelMask != 0u) {
+                  setStackSlots = terrainSlots.setDiffuse;
+                  setNormalSlots = terrainSlots.setNormal;
+                }
+
+                D3D11ShaderResourceView* blendSrv = blendMapSlot != kNoSlot
+                  ? m_context->m_state.ps.shaderResources.views[blendMapSlot].ptr()
+                  : nullptr;
+                const Rc<DxvkImageView> blendView =
+                  blendSrv != nullptr ? blendSrv->GetImageView() : nullptr;
+
+                float biomeData[4] = {};
+                const bool haveBiomeRect = readNamedConstant(
+                  m_context->m_state.vs.constantBuffers[0], terrainVs,
+                  "biomeData", biomeData, 4u);
+                const float biomeSizeX = biomeData[2] - biomeData[0];
+                const float biomeSizeZ = biomeData[3] - biomeData[1];
+
+                std::array<LegacyMaterialData::KenshiTerrainBiomeSet,
+                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
+                  capturedBiomeSets = {};
+
+                bool biomeComplete = blendChannelMask != 0u
+                  && additionalSetCount <= LegacyMaterialData::kKenshiTerrainBiomeSetCount
+                  && blendView != nullptr
+                  && haveBiomeRect
+                  && std::abs(biomeSizeX) > 1.0f
+                  && std::abs(biomeSizeZ) > 1.0f;
+
+                for (uint32_t set = 0u; set < additionalSetCount && biomeComplete; ++set) {
+                  D3D11ShaderResourceView* stackSrv = setStackSlots[set] != kNoSlot
+                    ? m_context->m_state.ps.shaderResources.views[setStackSlots[set]].ptr()
+                    : nullptr;
+                  const Rc<DxvkImageView> setArrayView =
+                    stackSrv != nullptr ? stackSrv->GetImageView() : nullptr;
+                  if (setArrayView == nullptr || setArrayView->image() == nullptr
+                   || setArrayView->image()->info().numLayers < 6u) {
+                    biomeComplete = false;
+                    break;
+                  }
+                  D3D11ShaderResourceView* setNormalSrv = setNormalSlots[set] != kNoSlot
+                    ? m_context->m_state.ps.shaderResources.views[setNormalSlots[set]].ptr()
+                    : nullptr;
+                  const Rc<DxvkImageView> setNormalArrayView =
+                    setNormalSrv != nullptr ? setNormalSrv->GetImageView() : nullptr;
+
+                  const std::string suffix = std::to_string(set + 1u);
+                  float setScalesA[4] = {};
+                  float setScalesB[4] = {};
+                  float setScalesC[4] = {};
+                  float setSlopeMin[4] = {};
+                  float setSlopeMax[4] = {};
+                  float setSlopeBlend[4] = {};
+                  float setOverlayMult[4] = {};
+                  float setTextureFade[4] = {};
+                  const auto named = [&suffix](const char* base) {
+                    return str::format(base, suffix);
+                  };
+                  if (!(readNamedConstant(psCb, terrainPs,
+                          named("scalesA").c_str(), setScalesA, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("scalesB").c_str(), setScalesB, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("scalesC").c_str(), setScalesC, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("slopeMin").c_str(), setSlopeMin, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("slopeMax").c_str(), setSlopeMax, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("slopeBlend").c_str(), setSlopeBlend, 4u)
+                     && readNamedConstant(psCb, terrainPs,
+                          named("overlayMult").c_str(), setOverlayMult, 4u))) {
+                    biomeComplete = false;
+                    break;
+                  }
+                  const bool haveSetTextureFade = readNamedConstant(
+                    psCb, terrainPs, named("textureFade").c_str(), setTextureFade, 4u);
+
+                  const float setLayerScales[6][2] = {
+                    { setScalesB[0], setScalesB[1] },
+                    { setScalesA[0], setScalesA[1] },
+                    { setScalesA[2], setScalesA[3] },
+                    { setScalesB[2], setScalesB[3] },
+                    { setScalesC[0], setScalesC[1] },
+                    { setScalesC[2], setScalesC[3] },
+                  };
+                  auto& biomeSet = capturedBiomeSets[set];
+                  for (uint32_t layer = 0u;
+                       layer < LegacyMaterialData::kKenshiTerrainLayerCount; ++layer) {
+                    const Rc<DxvkImageView> slice = getArraySliceView(
+                      m_context->m_device.ptr(), setArrayView, layer);
+                    if (slice == nullptr) {
+                      biomeComplete = false;
+                      break;
+                    }
+                    biomeSet.layers[layer] = TextureRef(slice);
+                    if (setNormalArrayView != nullptr
+                     && setNormalArrayView->image() != nullptr
+                     && setNormalArrayView->image()->info().numLayers >= 6u) {
+                      biomeSet.normals[layer] = TextureRef(getArraySliceView(
+                        m_context->m_device.ptr(), setNormalArrayView, layer));
+                    }
+                    biomeSet.layerScales[layer] =
+                      Vector2(setLayerScales[layer][0], setLayerScales[layer][1]);
+                  }
+                  if (!biomeComplete)
+                    break;
+                  biomeSet.slopeMin = Vector4(setSlopeMin[0], setSlopeMin[1],
+                                              setSlopeMin[2], setSlopeMin[3]);
+                  biomeSet.slopeMax = Vector4(setSlopeMax[0], setSlopeMax[1],
+                                              setSlopeMax[2], setSlopeMax[3]);
+                  biomeSet.slopeBlend = Vector4(setSlopeBlend[0], setSlopeBlend[1],
+                                                setSlopeBlend[2], setSlopeBlend[3]);
+                  biomeSet.overlayMult = Vector4(setOverlayMult[0], setOverlayMult[1],
+                                                 setOverlayMult[2], setOverlayMult[3]);
+                  // brightnessFix is one float4 shared by every set, component N
+                  // belonging to set N; the primary already read it above.
+                  biomeSet.brightnessFix = brightnessFix[set + 1u];
+                  biomeSet.heightWarp = !haveDistortion1 ? dcs.materialData.kenshiTerrainHeightWarp
+                    : set == 0u ? Vector2(familyDistortion0[2], familyDistortion0[3])
+                    : Vector2(familyDistortion1[2u * set - 2u], familyDistortion1[2u * set - 1u]);
+                  biomeSet.textureFade = haveSetTextureFade
+                    ? Vector4(setTextureFade[0], setTextureFade[1], setTextureFade[2], setTextureFade[3])
+                    : terrainTextureFade;
+                }
+
+                if (biomeComplete) {
+                  // Key the side table on the sets' own CONTENT: two tiles where
+                  // the same biomes meet share one entry, and a tile whose
+                  // neighbour changes gets a different one.
+                  XXH64_hash_t biomeKey = XXH64(
+                    &blendChannelMask, sizeof(blendChannelMask), 0);
+                  for (uint32_t set = 0u; set < additionalSetCount; ++set) {
+                    const auto& captured = capturedBiomeSets[set];
+                    for (uint32_t layer = 0u;
+                         layer < LegacyMaterialData::kKenshiTerrainLayerCount; ++layer) {
+                      const uint64_t layerKey = captured.layers[layer].getUniqueKey();
+                      biomeKey = XXH64(&layerKey, sizeof(layerKey), biomeKey);
+                      const uint64_t normalKey = captured.normals[layer].getUniqueKey();
+                      biomeKey = XXH64(&normalKey, sizeof(normalKey), biomeKey);
+                      biomeKey = XXH64(
+                        &captured.layerScales[layer], sizeof(Vector2), biomeKey);
+                    }
+                    biomeKey = XXH64(&captured.slopeMin, sizeof(Vector4), biomeKey);
+                    biomeKey = XXH64(&captured.slopeMax, sizeof(Vector4), biomeKey);
+                    biomeKey = XXH64(&captured.slopeBlend, sizeof(Vector4), biomeKey);
+                    biomeKey = XXH64(&captured.overlayMult, sizeof(Vector4), biomeKey);
+                    biomeKey = XXH64(&captured.brightnessFix, sizeof(float), biomeKey);
+                    biomeKey = XXH64(&captured.textureFade, sizeof(Vector4), biomeKey);
+                    biomeKey = XXH64(&captured.heightWarp, sizeof(Vector2), biomeKey);
+                  }
+                  // 0 means "no biome sets", so never hand it out as a key.
+                  if (biomeKey == 0u)
+                    biomeKey = 1u;
+
+                  SceneManager::registerKenshiTerrainBiomeSets(dcs.materialData, biomeKey, capturedBiomeSets);
+                  dcs.materialData.kenshiTerrainBiomeKey = biomeKey;
+                  dcs.materialData.kenshiTerrainBiomeBlend = TextureRef(blendView);
+                  dcs.materialData.kenshiTerrainBlendChannelMask = blendChannelMask;
+                  // detailBase is objectPos.xz * 0.0002, so recovering objectPos
+                  // costs a 5000x and the biome rect normalises it - exactly the
+                  // TEXCOORD3.zw the vertex shader builds.
+                  dcs.materialData.kenshiTerrainBiomeScale = Vector2(
+                    5000.0f / biomeSizeX, 5000.0f / biomeSizeZ);
+                  dcs.materialData.kenshiTerrainBiomeOffset = Vector2(
+                    -biomeData[0] / biomeSizeX, -biomeData[1] / biomeSizeZ);
+                }
+
+                // Bounded per SHADER, not per event: the first dozen terrain
+                // draws of a session belong to a loading screen and say nothing
+                // about the scene being looked at.
+                {
+                  static std::unordered_map<std::string, uint32_t> sBiomeLogged;
+                  const std::string& psName = terrainPs->GetName();
+                  if (kenshi_telemetry::enabled() && sBiomeLogged.size() < 32u && sBiomeLogged[psName]++ == 0u) {
+                    KENSHI_DIAGNOSTIC_INFO(str::format(
+                      "[D3D11Rtx][terrain-biome] ps=", psName,
+                      " channels=0x", std::hex, blendChannelMask, std::dec,
+                      " extraSets=", additionalSetCount,
+                      " blendMap=t",
+                      blendMapSlot == kNoSlot ? -1 : int32_t(blendMapSlot),
+                      " bound=", blendView != nullptr ? 1 : 0,
+                      " biomeRect=", haveBiomeRect ? 1 : 0,
+                      " complete=", biomeComplete ? 1 : 0,
+                      " biome=[", dcs.materialData.kenshiTerrainBiomeScale.x, ",",
+                      dcs.materialData.kenshiTerrainBiomeScale.y, "]+[",
+                      dcs.materialData.kenshiTerrainBiomeOffset.x, ",",
+                      dcs.materialData.kenshiTerrainBiomeOffset.y, "]"));
+                  }
+                }
+              }
+
+              static uint32_t sKenshiTerrainLogCount = 0;
+              if (kenshi_telemetry::enabled() && sKenshiTerrainLogCount < 8u) {
+                ++sKenshiTerrainLogCount;
+                KENSHI_DIAGNOSTIC_INFO(str::format(
+                  "[D3D11Rtx][terrain-blend] ps=", terrainPs->GetName(),
+                  " layerStack=t", layerStackSlot,
+                  " layers=", layerArrayView->image()->info().numLayers,
+                  " overlay=t", overlaySlot,
+                  " rect=[", overlayData[0], ",", overlayData[1], ",",
+                  overlayData[2], ",", overlayData[3], "]",
+                  " base=[", dcs.materialData.kenshiTerrainDetailScale.x, ",",
+                  dcs.materialData.kenshiTerrainDetailScale.y, "]+[",
+                  dcs.materialData.kenshiTerrainDetailOffset.x, ",",
+                  dcs.materialData.kenshiTerrainDetailOffset.y, "]",
+                  " scales=[", scalesB[0], ",", scalesB[1], "|",
+                  scalesA[0], ",", scalesA[1], "|", scalesA[2], ",", scalesA[3], "|",
+                  scalesB[2], ",", scalesB[3], "|", scalesC[0], ",", scalesC[1], "|",
+                  scalesC[2], ",", scalesC[3], "]",
+                  " slope=[", slopeMin[0], ",", slopeMax[0], ",", slopeBlend[0], "|",
+                  slopeMin[1], ",", slopeMax[1], ",", slopeBlend[1], "]",
+                  " overlayMult=[", overlayMult[0], ",", overlayMult[1], ",",
+                  overlayMult[2], ",", overlayMult[3], "]",
+                  " heightOffset=", dcs.materialData.kenshiTerrainHeightOffset,
+                  " space=", haveWorldOffset ? "world+offset" : "object"));
+              }
+            }
+          }
+        }
+      }
+    }
+    };
+    // Kenshi's G-buffer pass. Shadow, depth and effect passes never match.
+    const auto worldPass = [&](D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+      const auto& state = m_context->m_state;
+      const auto& targets = state.om.renderTargetViews;
+      return indexed && !m_midFrameRtxInjected && !m_forceRasterPassThroughThisFrame && !m_userSafeCaptureBaseline
+        && state.ia.primitiveTopology == topology
+        && targets[0].ptr() && targets[1].ptr() && targets[2].ptr() && !targets[3].ptr()
+        && state.om.depthStencilView.ptr();
+    };
+    if (!s_kenshiWorldShown && telemetryVs && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
+        && kenshi_direct::groundVertex(telemetryVs->GetBytecodeHash()) && worldPass(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))
+      s_kenshiWorldShown = true;
+    // Shader pairs only the direct scene's landscape families use. No page
+    // lookup, buffer inspection or distance test.
+    const auto directFamily = [&]() {
+      if (!telemetryVs || m_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+      const auto vs = telemetryVs->GetBytecodeHash();
+      if (!kenshi_direct::landscape::vertex(vs)) return false;
+      const auto* ps = m_context->m_state.ps.shader != nullptr ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
+      return ps && kenshi_direct::landscape::shader(vs, ps->GetBytecodeHash()) && worldPass();
+    };
+    // Drop a native draw only if the scene worker already holds its replacement.
+    const auto directDrop = [&]() {
+      auto& direct = kenshi_direct::front;
+      if (!direct.world) direct.world = worldPass();
+      if (!direct.supply || !telemetryVs) return false;
+      if (direct.supply->ground && kenshi_direct::groundVertex(telemetryVs->GetBytecodeHash()) && worldPass(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)) {
+        const auto* ps = m_context->m_state.ps.shader != nullptr ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
+        float blood[4] = {};
+        if (!ps || readNamedConstant(m_context->m_state.ps.constantBuffers[0], ps, "info", blood, 4u)) return false;
+        // Rain reaches the whole scene through these draws.
+        if (direct.ground < 8) terrain_dependencies::globals(m_context->m_state, kenshiGameFrame());
+        // In the wild nothing else may show where the camera is.
+        if (direct.ground++ < 2) { direct.cameraOnly = true; return false; }
+        terrain_profile::count(terrain_profile::DirectSkipped);
+        return true;
+      }
+      if (direct.supply->grass && telemetryVs->GetBytecodeHash() == kenshi_direct::grassVertex && worldPass()) {
+        ++direct.dropped;
+        terrain_profile::count(terrain_profile::DirectSkipped);
+        return true;
+      }
+      if (direct.supply->coverage && directFamily()) {
+        ++direct.dropped;
+        terrain_profile::count(terrain_profile::DirectSkipped);
+        // Now and then, note which ground map each page of rocks uses.
+        if ((direct.hiding ? direct.scatterShown : direct.sample % 64 == 0) && telemetryVs->GetBytecodeHash() == kenshi_direct::landscape::terrain) {
+          float world[16] = {}, offset[4] = {}, area[4] = {};
+          const auto& constants = m_context->m_state.vs.constantBuffers[0];
+          if (readNamedConstant(constants, telemetryVs, "worldMatrix", world, 16u) && readNamedConstant(constants, telemetryVs, "worldOffset", offset, 3u)
+              && readNamedConstant(constants, telemetryVs, "overlayData", area, 4u) && world[0] == 1.f && world[5] == 1.f && world[10] == 1.f) {
+            const auto cell = [](float v, float size) { return int(std::floor(v / size)); };
+            const int x = cell(area[0] + 18.f + 147456.f + 100.f, kenshi_world::regionSize), z = cell(area[1] + 18.f + 147456.f + 100.f, kenshi_world::regionSize);
+            if (x >= 0 && z >= 0 && x < kenshi_world::regionCount && z < kenshi_world::regionCount)
+              direct.rocks.push_back({ cell(world[12] + offset[0], 2304.f), cell(world[14] + offset[2], 2304.f), z * kenshi_world::regionCount + x, count });
+          }
+        }
+        return true;
+      }
+      const auto* structures = direct.structures();
+      if (!structures) return false;
+      const auto vs = telemetryVs->GetBytecodeHash();
+      const auto* ps = m_context->m_state.ps.shader != nullptr ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
+      if (!ps) return false;
+      const auto& origin = native_origin::lastPublished.origin;
+      // A single object has its place in its constants.
+      const uint64_t finished = kenshi_direct::structure::finished(vs);
+      const bool alone = finished || kenshi_direct::structure::single(vs);
+      const Matrix4* place = alone ? nullptr : instanceTransform;
+      Matrix4 own;
+      if (alone && !instanceTransform && structures->uses(count) && worldPass()) {
+        float world[16] = {};
+        if (!readNamedConstant(m_context->m_state.vs.constantBuffers[0], telemetryVs, "worldMatrix", world, 16u)) return false;
+        // Row or column storage. The other one holds 0, 0, 0 there.
+        const bool rows = world[3] != 0.f || world[7] != 0.f || world[11] != 0.f;
+        for (uint32_t c = 0; c < 4; ++c) for (uint32_t r = 0; r < 4; ++r) own[c][r] = rows ? world[r * 4 + c] : world[c * 4 + r];
+        place = &own;
+      }
+      if (place && (alone || kenshi_direct::structure::vertex(vs)) && worldPass()) {
+        kenshi_direct::structure::Corners corners;
+        const auto& vertices = m_context->m_state.ia.vertexBuffers[0];
+        if (vertices.buffer.ptr() && vertices.stride >= 12 && base >= 0) {
+          const uint64_t first = vertices.offset + uint64_t(base) * vertices.stride, size = vertices.buffer->Desc()->ByteWidth;
+          if (first < size) {
+            size_t known = 0;
+            corners.stride = vertices.stride;
+            corners.data = static_cast<const uint8_t*>(vertices.buffer->GetVertexStart(first, known));
+            corners.count = uint32_t(std::min<uint64_t>(std::min<uint64_t>(size - first, known) / vertices.stride, 64));
+          }
+        }
+        if (alone) {
+          // The insides of a building are single objects too and can have the same index count and place. Only a mesh that is known counts.
+          const uint64_t as = finished ? finished : vs;
+          const int part = corners.data && (finished || kenshi_direct::structure::shader(vs, ps->GetBytecodeHash()))
+            ? structures->find(as, count, *place, origin, corners) : -1;
+          if (part < 0 || finished) {
+            direct.otherMesh = finished || structures->find(as, count, *place, origin, {}) >= 0;
+            if (part >= 0) direct.unfinished.push_back(uint32_t(part));
+            return false;
+          }
+          direct.matched.push_back(uint32_t(part) | kenshi_direct::structure::alone);
+          terrain_profile::count(terrain_profile::DirectRigidSkipped);
+          return true;
+        }
+        const int part = kenshi_direct::structure::shader(vs, ps->GetBytecodeHash())
+          ? structures->find(vs, count, *instanceTransform, origin, corners) : -1;
+        if (part < 0) {
+          direct.otherMesh = corners.data && structures->find(vs, count, *instanceTransform, origin, {}) >= 0;
+          // The range also ends the building parts that only the game draws.
+          const float dx = (*instanceTransform)[3][0] + origin[0] - kenshi_direct::eyeX.load(std::memory_order_relaxed);
+          const float dz = (*instanceTransform)[3][2] + origin[2] - kenshi_direct::eyeZ.load(std::memory_order_relaxed);
+          return dx * dx + dz * dz > structures->range * structures->range * 1.1f;
+        }
+        // Dust strength is one value for the whole scene, read from any draw.
+        if (direct.matched.empty()) {
+          float colour[4] = {}, amount[4] = {};
+          const auto& constants = m_context->m_state.ps.constantBuffers[0];
+          if (readNamedConstant(constants, ps, "dustColour", colour, 3u) && readNamedConstant(constants, ps, "dustAmount", amount, 3u)
+              && amount[0] >= 0.f && amount[0] <= 4.f)
+            SceneManager::registerKenshiDust(Vector3(colour[0], colour[1], colour[2]), amount[0], amount[1], amount[2]);
+        }
+        direct.matched.push_back(uint32_t(part) | (corners.data ? 0u : kenshi_direct::structure::unsure));
+        terrain_profile::count(terrain_profile::DirectRigidSkipped);
+        return true;
+      }
+      if (telemetryVs->GetName() == "VS_231a720b50fa3456b5a48d7557f0663a34ce831c" && worldPass()) {
+        float world[16] = {};
+        if (!readNamedConstant(m_context->m_state.vs.constantBuffers[0], telemetryVs, "worldMatrix", world, 16u)) return false;
+        // Row or column storage. The other one holds 0, 0, 0 there.
+        const bool rows = world[3] != 0.f || world[7] != 0.f || world[11] != 0.f;
+        const float x = rows ? world[3] : world[12], z = rows ? world[11] : world[14];
+        if (!structures->covers(x + origin[0], z + origin[2])) return false;
+        ++direct.standIns;
+        return true;
+      }
+      return false;
+    };
+    if (kenshi_direct::front.requested && m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+      terrain_profile::Scope matchCpu(terrain_profile::Stage::DirectMatch,1);
+      kenshi_direct::front.cameraOnly = kenshi_direct::front.otherMesh = false;
+      if (directDrop()) {
+        m_allowNativeRasterForCurrentDraw = false;
+        return;
+      }
+    }
     const bool telemetryTerrain = telemetryVs != nullptr
       && (telemetryVs->GetName() == "VS_7507b1ef7b8fa1e2114493eaacd2a3cf653fae73"
        || telemetryVs->GetName() == "VS_96854ea3bb6b1014c5bae3a2f72f27667b393bea");
@@ -12724,6 +13409,33 @@ namespace dxvk {
       && !(kenshi_telemetry::enabled() && KenshiOptions::kenshiLogDrawTransitions()) && !(kenshi_telemetry::enabled() && KenshiOptions::kenshiLogEntrySteal())
       && s_onDemandDiagnosticsFramesRemaining == 0u);
     terrain_restore::DrawScope telemetryScope(m_context, telemetryTerrain, restoreCandidate);
+
+    // A part of a character. If all the game sends for it but pose and camera is as before, the earlier
+    // preparation is used again. Otherwise, and now and then to check that, it is prepared in full below.
+    kenshi_parts::Draw part;
+    if (restoreCandidate && !telemetryTerrain && indexed && instanceTransform == nullptr && part.begin(m_context->m_state)) {
+      auto& parts = kenshi_parts::state;
+      kenshi_parts::beginFrame(this, m_prevFrameRealSceneAccepted > 0u && !isRenderDocAttached());
+      if (parts.mode != kenshi_parts::Parts::Normal) part.since = kenshi_parts::nanoseconds();
+      if (parts.names) part.identify();
+      part.count = count; part.start = start; part.base = base; part.output = m_lastOutputExtent;
+      const uint64_t tried = part.since ? kenshi_parts::nanoseconds() : 0;
+      if (parts.wanted && part.cameraKnown(m_context->m_state) && m_drawCallID < kMaxConcurrentDraws
+       && s_traceFramesRemaining == 0u && !material_probe_front::armed
+       && !terrain_probe::request.load(std::memory_order_relaxed) && part.find(m_context->m_state)) {
+        DrawCallState prepared = part.entry->draw;
+        if (PrepareKenshiPart(part, prepared)) {
+          if (parts.mode != kenshi_parts::Parts::Compare && ++parts.hits % 256u != 0u) {
+            SubmitKenshiPart(part, std::move(prepared));
+            return;
+          }
+          part.prepared = std::move(prepared);
+          if (parts.mode != kenshi_parts::Parts::Compare && ++parts.checks % 1024u == 0u) parts.alarms = 0u;
+        }
+      }
+      if (part.since) part.extra = kenshi_parts::nanoseconds() - tried;
+    }
+
 
     // Flicker trace: logged before rejection, queued on the same CS stream as the accepted draw. An
     // ordinal joins entry to submit without assuming a transform is a position.
@@ -12928,6 +13640,24 @@ namespace dxvk {
 
           s_kenshiSunIntensity = sunColour[3] * ambientParams[3] * 2.0f;
           s_kenshiSunColourValid = true;
+
+          // The game walks its light list right after this quad, so this is where the list is read.
+          const float still[3] = {};
+          std::vector<Dx11LightDesc> lights;
+          if (native_lights::gather(kenshiGameFrame(),
+                native_origin::published ? native_origin::lastPublished.origin.data() : still, lights)) {
+            m_context->EmitCs([cLights = std::move(lights), cComplete = native_lights::active](DxvkContext* ctx) {
+              static_cast<RtxContext*>(ctx)->setKenshiLights(cLights, cComplete);
+            });
+          }
+          if (auto& direct = kenshi_direct::front; direct.requested) {
+            float wind[2]; double seconds;
+            if (native_lights::readWind(wind, seconds)) {
+              direct.wind[0] = wind[0]; direct.wind[1] = wind[1];
+              direct.clock = seconds;
+              direct.windKnown = true;
+            }
+          }
         }
       }
 
@@ -13046,7 +13776,7 @@ namespace dxvk {
             haveWorld = readNamedConstant(fogVolVsCb[0], fogVolVs, "worldMatrix", volWorld, 16u);
             if (!haveWorld && volType == 3u
              && s_kenshiOgreSameFrameCamera.owner == this
-             && s_kenshiOgreSameFrameCamera.appFrame == GetReflexFrameId()) {
+             && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame()) {
               float worldView[16] = {};
               if (readNamedConstant(fogVolVsCb[0], fogVolVs, "worldViewMatrix", worldView, 16u)) {
                 Matrix4Base<double> view, objectToView;
@@ -13255,20 +13985,12 @@ namespace dxvk {
       }
     }
 
-    // DX11_V479_KENSHI_LOCAL_LIGHTS: turn Kenshi's deferred light-volume draws
-    // into real Remix lights - campfires, lamps and ceiling spots.
+    // Kenshi's deferred light-volume draws as Remix lights: campfires, lamps and ceiling spots.
+    // While Kenshi's own light list is in use, these are only compared with it.
     //
-    // The generic DX11_V319 light-volume path below cannot serve this game. It
-    // takes the light's position from objectToWorld and its range from that
-    // matrix's scale, but Kenshi's light_vs exposes ONE combined
-    // `worldViewProjMatrix` and nothing else, so no world matrix is recoverable
-    // and its `!isIdentityExact(lightToWorld)` guard rejects every light.
-    // Measured: zero [light-volume] lines in any run. Even if it fired, colour,
-    // intensity and cone are static options there, so every light would be
-    // white and every spot a point.
-    //
-    // Everything needed is a NAMED constant on the draw instead
-    // (Kenshi Base/data/materials/deferred/deferred.hlsl, `light_fs`):
+    // The generic light-volume path below cannot serve this game: light_vs exposes one combined
+    // worldViewProjMatrix, so no world matrix is recoverable. Everything needed is a named
+    // constant on the draw instead (deferred.hlsl, light_fs):
     //
     //   diffuseColour  rgb
     //   falloff        (constant, linear, quadratic, RADIUS = .w)
@@ -13278,24 +14000,16 @@ namespace dxvk {
     //   spot           (cos inner, cos outer, exponent)
     //   viewMatrix     the world->view matrix, in this same buffer
     //
-    // One rule covers every light in the game because Kenshi has no per-type
-    // code either: `light_fs` is a single shader with a SPOTLIGHT define. The
-    // point permutation (PS 5fe7908b, 272 B) and the spot one (0375f65b, 288 B)
-    // put viewMatrix at different offsets (144 vs 160), which is exactly why
-    // this reads by NAME through shader reflection and never by offset.
+    // Read by name through reflection, because the point and spot permutations put viewMatrix at
+    // different offsets.
     //
-    // CAMERA. `position` is camera-relative, so the absolute position needs the
-    // camera - and it is recoverable from this very buffer, which makes the
-    // whole thing self-contained and independent of camera recovery elsewhere.
-    // The 16 floats are the world->view matrix in COLUMN-MAJOR storage, so
-    // register k is COLUMN k: R[r][c] = m[4c+r] and t[c] = m[12+c]. With
-    // camera = inverse(viewMatrix)[3].xyz. V479 incorrectly used -transpose(R)*t:
-    // Kenshi's view basis is not perfectly orthonormal, so that shortcut drifts.
-    // V794: the nine shared sunset/night lights differ by 1.101955 game units
-    // with the shortcut and 0.000043 with full inversion of the raw captured
-    // matrices. Recover from this draw, then add its camera-relative position.
+    // The absolute position needs the camera, which viewMatrix gives: camera =
+    // inverse(viewMatrix)[3].xyz, stored column-major. -transpose(R)*t is not enough, as Kenshi's
+    // view basis is not perfectly orthonormal and the shortcut drifts.
+    const bool lightsFromList = native_lights::activeFrame == kenshiGameFrame() && native_lights::active;
+    if (lightsFromList && classifyShaders && lightDetector && !native_lights::compareFrame) return;
     if (KenshiOptions::kenshiLightDrive() && lightDetector
-     && s_kenshiLightsThisFrame < KenshiOptions::kenshiLightMaxPerFrame()) {
+     && (lightsFromList || s_kenshiLightsThisFrame < KenshiOptions::kenshiLightMaxPerFrame())) {
       const D3D11CommonShader* litPs = m_context->m_state.ps.shader != nullptr
         ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
       const auto& litCb = m_context->m_state.ps.constantBuffers;
@@ -13332,61 +14046,19 @@ namespace dxvk {
             const float wz = float(viewToWorld[3][2] + double(position[2]));
 
             if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz)) {
-              // Brightness. LightUtils::calculateRadiance normalises Diffuse to its peak, so `power` cannot ride in
-              // the colour. Intensity there is proportional to Range^2, and matching Kenshi's attenuation against
-              // an inverse square at a fixed fraction of the radius gives intensity ~ power * radius^2, so
-              // sqrt(power) is folded into Range.
-              // Kenshi's falloff is a bounded polynomial, 1.0 at the light and exactly 0 at the radius. Its
-              // (constant, linear, quadratic) triple measures (1, 0, 0), which lands calculateIntensity on its
-              // "full power until the range runs out" branch; the triple is copied through in case the game
-              // varies it.
-              float range = radius;
-              if (KenshiOptions::kenshiLightUsePower())
-                range *= std::sqrt(std::max(power, 0.0f));
-              range *= std::sqrt(std::max(KenshiOptions::kenshiLightIntensityScale(), 0.0f));
-
               float direction[3] = {};
               float spot[3] = {};
               const bool isSpot =
                    readNamedConstant(litCb[0], litPs, "direction", direction, 3u)
                 && readNamedConstant(litCb[0], litPs, "spot", spot, 3u);
+              const float world[3] = { wx, wy, wz };
 
-              Dx11LightDesc light;
-              if (isSpot) {
-                // Kenshi: spotFactor = pow(saturate(a - spot.y) / (spot.x - spot.y), spot.z)
-                // with a = dot(direction, -lightDir), so spot.x is the cosine of
-                // the INNER half-angle and spot.y the OUTER one.
-                //
-                // Remix's createFromPointSpot recomputes cos(Phi/2) and
-                // cos(Theta/2) from these, so passing the full angles back
-                // round-trips the cosines exactly.
-                const float cosInner = std::min(1.0f, std::max(-1.0f, spot[0]));
-                const float cosOuter = std::min(1.0f, std::max(-1.0f, spot[1]));
-                const float theta = 2.0f * std::acos(cosInner);
-                const float phi   = 2.0f * std::acos(std::min(cosOuter, cosInner));
-                light = Dx11LightStateApi::makeSpot(
-                  wx, wy, wz,
-                  direction[0], direction[1], direction[2],
-                  diffuseColour[0], diffuseColour[1], diffuseColour[2],
-                  theta, phi, range);
-                // Remix maps Falloff to the spot's Focus, which is what
-                // Kenshi's spot.z exponent is.
-                light.Falloff = spot[2];
-              } else {
-                light = Dx11LightStateApi::makePoint(
-                  wx, wy, wz,
-                  diffuseColour[0], diffuseColour[1], diffuseColour[2],
-                  range);
+              if (lightsFromList) {
+                native_lights::compare(world, radius, power);
+                return;
               }
 
-              light.Attenuation0 = falloff[0];
-              light.Attenuation1 = falloff[1];
-              light.Attenuation2 = falloff[2];
-
-              // Carry the game's own volume radius through, so LightManager can ask "would Kenshi still draw this
-              // light?" with the radius Kenshi culls on.
-              light.KenshiCullRadius = radius;
-              light.KenshiPower = power;
+              const Dx11LightDesc light = native_lights::describe(isSpot, world, direction, diffuseColour, falloff, spot, power);
 
               ++s_kenshiLightsThisFrame;
               m_context->EmitCs([cLight = light](DxvkContext* ctx) {
@@ -14504,6 +15176,32 @@ namespace dxvk {
       ++m_submitRejectStats.vertexRangeRejected;
       return;
     }
+    // WRITE_DISCARD gives the game a new memory block at once, but the buffer switches to it only when the CS
+    // thread gets there. Reading through the buffer could therefore return an earlier frame's data, so read the
+    // block that Map handed to the game.
+    const auto frontendBytes = [this](const RasterBuffer& buf) -> const void* {
+      const void* published = buf.mapPtr(0);
+      if (published == nullptr)
+        return nullptr;
+      const DxvkBuffer* backing = buf.buffer().ptr();
+      const void* result = published;
+      const auto resolve = [&](D3D11Buffer* source) {
+        if (source == nullptr || source->GetBuffer().ptr() != backing)
+          return false;
+        const DxvkBufferSliceHandle mapped = source->GetMappedSlice();
+        if (source->GetMapMode() != D3D11_COMMON_BUFFER_MAP_MODE_NONE
+         && mapped.mapPtr != nullptr && buf.offset() < mapped.length)
+          result = static_cast<const uint8_t*>(mapped.mapPtr) + buf.offset();
+        return true;
+      };
+      const auto& ia = m_context->m_state.ia;
+      if (resolve(ia.indexBuffer.buffer.ptr()))
+        return result;
+      for (const auto& binding : ia.vertexBuffers)
+        if (resolve(binding.buffer.ptr()))
+          break;
+      return result;
+    };
     uint32_t drawVertexCount;
     uint32_t hashStart = 0;
     uint32_t hashCount;
@@ -14558,7 +15256,7 @@ namespace dxvk {
       // is too large to scan cheaply on the submit thread.
       uint32_t maxIndexPlusOne = 0;
       const uint32_t idxStrideBytes = std::max(idxBuffer.stride(), 1u);
-      const void* idxScan = idxBuffer.defined() ? idxBuffer.mapPtr(0) : nullptr;
+      const void* idxScan = idxBuffer.defined() ? frontendBytes(idxBuffer) : nullptr;
       bool idxFromShadow = false;
 
       // DX11_V319_INDEX_SHADOW: a static index buffer is device-local, so
@@ -14913,7 +15611,7 @@ namespace dxvk {
       auto snapshotVertexBuffer = [&](RasterBuffer& buf) {
         if (!buf.defined() || buf.stride() == 0 || drawVertexCount == 0)
           return;
-        const void* srcMap = buf.mapPtr(0);
+        const void* srcMap = frontendBytes(buf);
         if (srcMap == nullptr)
           return; // device-local: not renameable, safe to bind directly
 
@@ -14977,7 +15675,7 @@ namespace dxvk {
       geo.color0Buffer   = colBuffer;
 
       if (indexed && idxBuffer.defined()) {
-        const void* srcMap = idxBuffer.mapPtr(0);
+        const void* srcMap = frontendBytes(idxBuffer);
         if (srcMap != nullptr) {
           const uint32_t idxStrideBytesSnap = std::max(idxBuffer.stride(), 1u);
           const VkDeviceSize wanted = VkDeviceSize(count) * idxStrideBytesSnap;
@@ -15619,6 +16317,8 @@ namespace dxvk {
                 applyKenshiBoneUsage(weightBinding.buffer.ptr(), weightOffset, weightBinding.stride,
                   indexBinding.buffer.ptr(), indexOffset, indexBinding.stride, drawVertexCount,
                   kenshiOgreSkinningData);
+              part.streams = { weightBinding.buffer.ptr(), indexBinding.buffer.ptr(), weightOffset, indexOffset,
+                weightBinding.stride, indexBinding.stride, drawVertexCount, skinBonesPerVertex, explicitWeights };
               kenshiOgreSkinnedDraw = true;
               ++s_kenshiSkinnedDraws;
 
@@ -16105,8 +16805,7 @@ namespace dxvk {
     const bool kenshiOgreIdentityWorldProven =
          s_kenshiOgreIdentityWorldProof.proven
       && s_kenshiOgreIdentityWorldProof.owner == this
-      && s_kenshiOgreIdentityWorldProof.frame
-           == m_context->m_device->getCurrentFrameId();
+      && s_kenshiOgreIdentityWorldProof.frame == kenshiGameFrame();
 
     if (pcsx2PostTransformDraw) {
       // The reconstructed buffer above is canonical view space. worldToView
@@ -16231,6 +16930,9 @@ namespace dxvk {
       // Lets camera-manager diagnostics correlate a decision back to the
       // originating shader (cached at shader creation, not hashed per draw).
       dcs.programmableVertexShaderBytecodeHash = commonVs->GetBytecodeHash();
+      dcs.kenshiDirectFamily = directFamily();
+      dcs.kenshiOtherMesh = kenshi_direct::front.requested && kenshi_direct::front.otherMesh;
+      dcs.kenshiCameraOnly = kenshi_direct::front.requested && telemetryTerrain && kenshi_direct::front.cameraOnly;
     }
     if (dcs.usesPixelShader) {
       const D3D11CommonShader* commonPs = m_context->m_state.ps.shader->GetCommonShader();
@@ -16725,6 +17427,7 @@ namespace dxvk {
       target.zEnable = dcs.zEnable; target.zWriteEnable = dcs.zWriteEnable;
       target.stencilEnabled = dcs.stencilEnabled;
       target.allowMainCameraUpdate = dcs.allowMainCameraUpdate;
+      target.kenshiCameraOnly = dcs.kenshiCameraOnly;
     };
     if (preparedEligible) {
       preparedKey = XXH3_64bits(preparedInput.bytes.data(), preparedInput.bytes.size());
@@ -16765,7 +17468,7 @@ namespace dxvk {
           s_frameSubmittedWithoutCapture.fetch_add(1u, std::memory_order_relaxed);
           // FillMaterialData publishes these globals even if the same tile's
           // material was already seen. Preserve last-writer behavior on hits.
-          terrain_dependencies::globals(m_context->m_state, m_context->m_device->getCurrentFrameId());
+          terrain_dependencies::globals(m_context->m_state, kenshiGameFrame());
           const auto dedupe = makeInstanceDedupeKey(reused.geometryData,
             reused.transformData.objectToWorld, reused.skinningData);
           if (kDedupeDuplicateScenePassDraws
@@ -16775,6 +17478,8 @@ namespace dxvk {
           }
           terrain_restore::commit(m_context, true, m_allowNativeRasterForCurrentDraw);
           terrain_profile::count(terrain_profile::Accepted);
+          if (terrainCpuDraw.armed && !telemetryTerrain)
+            terrainCpuDraw.attribution=directFamily() ? terrain_profile::LandscapeTime : terrain_profile::OtherTime;
           const auto preparedParams = entry.params;
           material_probe_front::record(materialProbeEmit, m_context->m_state, reused, nullptr);
           // V857: moved into the command unless Lean Enqueue is off.
@@ -16826,7 +17531,7 @@ namespace dxvk {
       preparedMaterial->second.lastUsed = preparedFrame;
       ++preparedCache.materialHits;
       if (preparedCache.moving) ++preparedCache.movingMaterialHits;
-      terrain_dependencies::globals(m_context->m_state, m_context->m_device->getCurrentFrameId());
+      terrain_dependencies::globals(m_context->m_state, kenshiGameFrame());
     } else {
       terrain_profile::Scope materialReuseScope(terrain_profile::Stage::Material);
       // Capture bypasses reuse; inspect its existing entry without replacing it.
@@ -17652,422 +18357,7 @@ namespace dxvk {
 
     cityExtensions.finish();
     terrain_profile::Scope terrainCpuMaterial(terrain_profile::Stage::TerrainMaterial);
-    // Bind one detail layer of the terrain's diffuseMaps array as the material's secondary texture, with
-    // the transform from the overlay coordinate to that layer's tiled detail coordinate; the RT material
-    // multiplies the colour map by it, as the game's pixel shader does. The layer stack is a
-    // Texture2DArray, so a single-slice view is created per slice and cached (getImageHash() mixes in the
-    // layer index).
-    if (!preparedMaterialHit) {
-      const D3D11CommonShader* terrainPs =
-        m_context->m_state.ps.shader != nullptr
-          ? m_context->m_state.ps.shader->GetCommonShader() : nullptr;
-      if (terrainPs != nullptr && !dcs.materialData.useSecondaryTextureForOpacity) {
-        // Not kInvalidResourceSlot: that constant is 0 and `diffuseMaps` is bound at t0 in every terrain
-        // shader, so 0 cannot mean "not found" (and a dual-set shader's `diffuseMaps1` at t6 must not
-        // overwrite the real stack).
-        static constexpr uint32_t kNoSlot = UINT32_MAX;
-        const auto& terrainSlots = getTextureResourceProfile(terrainPs).terrainSlots();
-        const uint32_t layerStackSlot = terrainSlots.diffuse;
-        const uint32_t normalStackSlot = terrainSlots.normal;
-        const bool declaresOverlay = terrainSlots.declaresOverlay;
-
-        // Both names together are the terrain contract; `diffuseMaps` alone
-        // would also match a shader that merely reuses the name.
-        // usesTexture(), not a slot comparison: colorTextureSlot uses 0 as its
-        // invalid value too, so a legitimate albedo at t0 would read as absent.
-        if (layerStackSlot != kNoSlot && declaresOverlay
-         && dcs.materialData.usesTexture()) {
-          D3D11ShaderResourceView* layerSrv =
-            m_context->m_state.ps.shaderResources.views[layerStackSlot].ptr();
-          const Rc<DxvkImageView> layerArrayView =
-            layerSrv != nullptr ? layerSrv->GetImageView() : nullptr;
-          D3D11ShaderResourceView* normalSrv =
-            normalStackSlot != kNoSlot
-              ? m_context->m_state.ps.shaderResources.views[normalStackSlot].ptr()
-              : nullptr;
-          const Rc<DxvkImageView> normalArrayView =
-            normalSrv != nullptr ? normalSrv->GetImageView() : nullptr;
-
-          if (layerArrayView != nullptr
-           && layerArrayView->image() != nullptr
-           && layerArrayView->image()->info().numLayers > 1u) {
-            const Rc<DxvkImageView> sliceView =
-              getArraySliceView(m_context->m_device.ptr(), layerArrayView, 0u);
-
-            // scalesB.xy is layer 0's tiling, and overlayData is the
-            // object-space rect the overlay coordinate spans; both are read by
-            // reflected NAME, so a shader with a different constant layout
-            // simply fails the lookup rather than reading another field.
-            float scalesB[4] = {};
-            float overlayData[4] = {};
-            const bool haveScales = readNamedConstant(
-              m_context->m_state.ps.constantBuffers[0], terrainPs, "scalesB", scalesB, 4u);
-            const D3D11CommonShader* terrainVs =
-              m_context->m_state.vs.shader != nullptr
-                ? m_context->m_state.vs.shader->GetCommonShader() : nullptr;
-            const bool haveRect = readNamedConstant(
-              m_context->m_state.vs.constantBuffers[0], terrainVs, "overlayData", overlayData, 4u);
-
-            const float rectSizeX = overlayData[2] - overlayData[0];
-            const float rectSizeZ = overlayData[3] - overlayData[1];
-
-            // The whole layer stack, plus the splat map that weighs it and the constants that blend it. Layer
-            // order follows the pixel shader: 0 and 3 are the overlay-weighted ground pair, 1 and 2 the
-            // slope-banded layers (2 is the cliff), 4 and 5 the remaining overlay-weighted layers.
-            float scalesA[4] = {};
-            float scalesC[4] = {};
-            float slopeMin[4] = {};
-            float slopeMax[4] = {};
-            float slopeBlend[4] = {};
-            float overlayMult[4] = {};
-            float textureFade[4] = {};
-            float brightnessFix[4] = {};
-            const auto& psCb = m_context->m_state.ps.constantBuffers[0];
-            const bool haveBlendConstants =
-                 readNamedConstant(psCb, terrainPs, "scalesA", scalesA, 4u)
-              && readNamedConstant(psCb, terrainPs, "scalesC", scalesC, 4u)
-              && readNamedConstant(psCb, terrainPs, "slopeMin", slopeMin, 4u)
-              && readNamedConstant(psCb, terrainPs, "slopeMax", slopeMax, 4u)
-              && readNamedConstant(psCb, terrainPs, "slopeBlend", slopeBlend, 4u)
-              && readNamedConstant(psCb, terrainPs, "overlayMult", overlayMult, 4u)
-              && readNamedConstant(psCb, terrainPs, "brightnessFix", brightnessFix, 4u);
-            const bool haveTextureFade = readNamedConstant(
-              psCb, terrainPs, "textureFade", textureFade, 4u);
-
-            const uint32_t overlaySlot = terrainSlots.overlay;
-            D3D11ShaderResourceView* overlaySrv =
-              overlaySlot != kNoSlot
-                ? m_context->m_state.ps.shaderResources.views[overlaySlot].ptr()
-                : nullptr;
-            const Rc<DxvkImageView> overlayView =
-              overlaySrv != nullptr ? overlaySrv->GetImageView() : nullptr;
-
-            if (sliceView != nullptr && haveScales && haveRect
-             && haveBlendConstants && overlayView != nullptr
-             && std::abs(rectSizeX) > 1.0f && std::abs(rectSizeZ) > 1.0f
-             && scalesB[0] != 0.0f && scalesB[1] != 0.0f) {
-              // objectPos.xz = uv * rectSize + rectMin, then the vertex shader's
-              // own 1/5000; each layer then applies its own scale on top.
-              static constexpr float kKenshiDetailUvScale = 0.0002f;
-              dcs.materialData.kenshiTerrainBlend =
-                terrainVs != nullptr && terrainVs->GetKenshiProjection() == 3u ? 2u : 1u;
-              // Retain colourMap's native sampler in slot 0: regional map UVs can leave [0,1] on rocks and must
-              // clamp, not repeat. Terrain owns slot 1 for its separately tiled detail layers.
-              dcs.materialData.samplers[1] = dcs.materialData.samplers[0];
-              uint32_t detailSamplerSlot = layerStackSlot;
-              if (terrainPs->GetSampledSamplerSlot(layerStackSlot, detailSamplerSlot)
-               && detailSamplerSlot < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
-                D3D11SamplerState* detailSampler =
-                  m_context->m_state.ps.samplers[detailSamplerSlot];
-                if (detailSampler != nullptr)
-                  dcs.materialData.samplers[1] = detailSampler->GetDXVKSampler();
-              }
-              dcs.materialData.kenshiTerrainDetailScale = Vector2(
-                rectSizeX * kKenshiDetailUvScale,
-                rectSizeZ * kKenshiDetailUvScale);
-              dcs.materialData.kenshiTerrainDetailOffset = Vector2(
-                overlayData[0] * kKenshiDetailUvScale,
-                overlayData[1] * kKenshiDetailUvScale);
-
-              // Layer -> tiling pair, straight from the sample instructions.
-              const float layerScales[6][2] = {
-                { scalesB[0], scalesB[1] },  // 0 ground base
-                { scalesA[0], scalesA[1] },  // 1 slope band x
-                { scalesA[2], scalesA[3] },  // 2 cliff, slope band y
-                { scalesB[2], scalesB[3] },  // 3 overlay max(x,y)
-                { scalesC[0], scalesC[1] },  // 4 overlay z
-                { scalesC[2], scalesC[3] },  // 5 overlay w
-              };
-              std::array<TextureRef, LegacyMaterialData::kKenshiTerrainLayerCount>
-                terrainNormalSlices = {};
-              for (uint32_t layer = 0; layer < 6u; ++layer) {
-                dcs.materialData.kenshiTerrainLayers[layer] =
-                  TextureRef(getArraySliceView(
-                    m_context->m_device.ptr(), layerArrayView, layer));
-                if (normalArrayView != nullptr
-                 && normalArrayView->image() != nullptr
-                 && normalArrayView->image()->info().numLayers >= 6u) {
-                  terrainNormalSlices[layer] =
-                    TextureRef(getArraySliceView(
-                      m_context->m_device.ptr(), normalArrayView, layer));
-                }
-                dcs.materialData.kenshiTerrainLayerScales[layer] =
-                  Vector2(layerScales[layer][0], layerScales[layer][1]);
-              }
-              dcs.materialData.kenshiTerrainOverlay = TextureRef(overlayView);
-              dcs.materialData.kenshiTerrainSlopeMin =
-                Vector4(slopeMin[0], slopeMin[1], slopeMin[2], slopeMin[3]);
-              dcs.materialData.kenshiTerrainSlopeMax =
-                Vector4(slopeMax[0], slopeMax[1], slopeMax[2], slopeMax[3]);
-              dcs.materialData.kenshiTerrainSlopeBlend =
-                Vector4(slopeBlend[0], slopeBlend[1], slopeBlend[2], slopeBlend[3]);
-              dcs.materialData.kenshiTerrainOverlayMult =
-                Vector4(overlayMult[0], overlayMult[1], overlayMult[2], overlayMult[3]);
-              dcs.materialData.kenshiTerrainBrightnessFix = brightnessFix[0];
-              const Vector4 terrainTextureFade = haveTextureFade
-                ? Vector4(textureFade[0], textureFade[1], textureFade[2], textureFade[3])
-                : Vector4(0.0f, 0.0f, 0.0f, 0.0f);
-              // The cliff layer's second coordinate is the vertex shader's
-              // height term, 1 - texturePos.y * 0.0002, and the two terrain
-              // families do not agree on what texture space is. The ground
-              // tiles against OBJECT position, so texturePos = hit - o2wT. The
-              // terrain-blended rock family tiles against world position plus
-              // its own `worldOffset`, so texturePos = hit + worldOffset.
-              // Both are `hit + delta`, and the shader wants -delta.
-              float familyWorldOffset[4] = {};
-              const bool haveWorldOffset = readNamedConstant(
-                m_context->m_state.vs.constantBuffers[0], terrainVs,
-                "worldOffset", familyWorldOffset, 3u);
-              // Same name and byte offset (144) in both terrain vertex shaders, so one reflected lookup covers both.
-              float familyDistortion0[4] = {};
-              if (readNamedConstant(
-                    m_context->m_state.vs.constantBuffers[0], terrainVs,
-                    "distortion0", familyDistortion0, 4u)) {
-                dcs.materialData.kenshiTerrainHeightWarp =
-                  Vector2(familyDistortion0[0], familyDistortion0[1]);
-              }
-              dcs.materialData.kenshiTerrainHeightOffset = haveWorldOffset
-                ? -familyWorldOffset[1]
-                : dcs.transformData.objectToWorld[3][1];
-              SceneManager::registerKenshiTerrainNormals(
-                dcs.materialData, terrainNormalSlices, terrainTextureFade);
-
-              // Capture the neighbouring biome sets. Additive: on any shortfall the channel mask stays 0 and the
-              // material behaves as a single-set one. No "defer this draw" path is needed - the terrain record is
-              // content-addressed with the mask in its identity, so a tile whose blendMap was not yet bound
-              // registers the hard-boundary set and moves to the blended one once the texture arrives.
-              if (KenshiTerrainOptions::biomeBlend()) {
-                const uint32_t blendChannelMask =
-                  kenshiTerrainBlendChannelMask(terrainPs);
-                uint32_t additionalSetCount = 0u;
-                for (uint32_t bits = blendChannelMask; bits != 0u; bits >>= 1u)
-                  additionalSetCount += bits & 1u;
-
-                const uint32_t blendMapSlot = blendChannelMask != 0u ? terrainSlots.blend : kNoSlot;
-                std::array<uint32_t,
-                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
-                  setStackSlots = { kNoSlot, kNoSlot, kNoSlot };
-                std::array<uint32_t,
-                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
-                  setNormalSlots = { kNoSlot, kNoSlot, kNoSlot };
-                if (blendChannelMask != 0u) {
-                  setStackSlots = terrainSlots.setDiffuse;
-                  setNormalSlots = terrainSlots.setNormal;
-                }
-
-                D3D11ShaderResourceView* blendSrv = blendMapSlot != kNoSlot
-                  ? m_context->m_state.ps.shaderResources.views[blendMapSlot].ptr()
-                  : nullptr;
-                const Rc<DxvkImageView> blendView =
-                  blendSrv != nullptr ? blendSrv->GetImageView() : nullptr;
-
-                float biomeData[4] = {};
-                const bool haveBiomeRect = readNamedConstant(
-                  m_context->m_state.vs.constantBuffers[0], terrainVs,
-                  "biomeData", biomeData, 4u);
-                const float biomeSizeX = biomeData[2] - biomeData[0];
-                const float biomeSizeZ = biomeData[3] - biomeData[1];
-
-                std::array<LegacyMaterialData::KenshiTerrainBiomeSet,
-                           LegacyMaterialData::kKenshiTerrainBiomeSetCount>
-                  capturedBiomeSets = {};
-
-                bool biomeComplete = blendChannelMask != 0u
-                  && additionalSetCount <= LegacyMaterialData::kKenshiTerrainBiomeSetCount
-                  && blendView != nullptr
-                  && haveBiomeRect
-                  && std::abs(biomeSizeX) > 1.0f
-                  && std::abs(biomeSizeZ) > 1.0f;
-
-                for (uint32_t set = 0u; set < additionalSetCount && biomeComplete; ++set) {
-                  D3D11ShaderResourceView* stackSrv = setStackSlots[set] != kNoSlot
-                    ? m_context->m_state.ps.shaderResources.views[setStackSlots[set]].ptr()
-                    : nullptr;
-                  const Rc<DxvkImageView> setArrayView =
-                    stackSrv != nullptr ? stackSrv->GetImageView() : nullptr;
-                  if (setArrayView == nullptr || setArrayView->image() == nullptr
-                   || setArrayView->image()->info().numLayers < 6u) {
-                    biomeComplete = false;
-                    break;
-                  }
-                  D3D11ShaderResourceView* setNormalSrv = setNormalSlots[set] != kNoSlot
-                    ? m_context->m_state.ps.shaderResources.views[setNormalSlots[set]].ptr()
-                    : nullptr;
-                  const Rc<DxvkImageView> setNormalArrayView =
-                    setNormalSrv != nullptr ? setNormalSrv->GetImageView() : nullptr;
-
-                  const std::string suffix = std::to_string(set + 1u);
-                  float setScalesA[4] = {};
-                  float setScalesB[4] = {};
-                  float setScalesC[4] = {};
-                  float setSlopeMin[4] = {};
-                  float setSlopeMax[4] = {};
-                  float setSlopeBlend[4] = {};
-                  float setOverlayMult[4] = {};
-                  float setTextureFade[4] = {};
-                  const auto named = [&suffix](const char* base) {
-                    return str::format(base, suffix);
-                  };
-                  if (!(readNamedConstant(psCb, terrainPs,
-                          named("scalesA").c_str(), setScalesA, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("scalesB").c_str(), setScalesB, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("scalesC").c_str(), setScalesC, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("slopeMin").c_str(), setSlopeMin, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("slopeMax").c_str(), setSlopeMax, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("slopeBlend").c_str(), setSlopeBlend, 4u)
-                     && readNamedConstant(psCb, terrainPs,
-                          named("overlayMult").c_str(), setOverlayMult, 4u))) {
-                    biomeComplete = false;
-                    break;
-                  }
-                  const bool haveSetTextureFade = readNamedConstant(
-                    psCb, terrainPs, named("textureFade").c_str(), setTextureFade, 4u);
-
-                  const float setLayerScales[6][2] = {
-                    { setScalesB[0], setScalesB[1] },
-                    { setScalesA[0], setScalesA[1] },
-                    { setScalesA[2], setScalesA[3] },
-                    { setScalesB[2], setScalesB[3] },
-                    { setScalesC[0], setScalesC[1] },
-                    { setScalesC[2], setScalesC[3] },
-                  };
-                  auto& biomeSet = capturedBiomeSets[set];
-                  for (uint32_t layer = 0u;
-                       layer < LegacyMaterialData::kKenshiTerrainLayerCount; ++layer) {
-                    const Rc<DxvkImageView> slice = getArraySliceView(
-                      m_context->m_device.ptr(), setArrayView, layer);
-                    if (slice == nullptr) {
-                      biomeComplete = false;
-                      break;
-                    }
-                    biomeSet.layers[layer] = TextureRef(slice);
-                    if (setNormalArrayView != nullptr
-                     && setNormalArrayView->image() != nullptr
-                     && setNormalArrayView->image()->info().numLayers >= 6u) {
-                      biomeSet.normals[layer] = TextureRef(getArraySliceView(
-                        m_context->m_device.ptr(), setNormalArrayView, layer));
-                    }
-                    biomeSet.layerScales[layer] =
-                      Vector2(setLayerScales[layer][0], setLayerScales[layer][1]);
-                  }
-                  if (!biomeComplete)
-                    break;
-                  biomeSet.slopeMin = Vector4(setSlopeMin[0], setSlopeMin[1],
-                                              setSlopeMin[2], setSlopeMin[3]);
-                  biomeSet.slopeMax = Vector4(setSlopeMax[0], setSlopeMax[1],
-                                              setSlopeMax[2], setSlopeMax[3]);
-                  biomeSet.slopeBlend = Vector4(setSlopeBlend[0], setSlopeBlend[1],
-                                                setSlopeBlend[2], setSlopeBlend[3]);
-                  biomeSet.overlayMult = Vector4(setOverlayMult[0], setOverlayMult[1],
-                                                 setOverlayMult[2], setOverlayMult[3]);
-                  // brightnessFix is one float4 shared by every set, component N
-                  // belonging to set N; the primary already read it above.
-                  biomeSet.brightnessFix = brightnessFix[set + 1u];
-                  biomeSet.textureFade = haveSetTextureFade
-                    ? Vector4(setTextureFade[0], setTextureFade[1], setTextureFade[2], setTextureFade[3])
-                    : terrainTextureFade;
-                }
-
-                if (biomeComplete) {
-                  // Key the side table on the sets' own CONTENT: two tiles where
-                  // the same biomes meet share one entry, and a tile whose
-                  // neighbour changes gets a different one.
-                  XXH64_hash_t biomeKey = XXH64(
-                    &blendChannelMask, sizeof(blendChannelMask), 0);
-                  for (uint32_t set = 0u; set < additionalSetCount; ++set) {
-                    const auto& captured = capturedBiomeSets[set];
-                    for (uint32_t layer = 0u;
-                         layer < LegacyMaterialData::kKenshiTerrainLayerCount; ++layer) {
-                      const uint64_t layerKey = captured.layers[layer].getUniqueKey();
-                      biomeKey = XXH64(&layerKey, sizeof(layerKey), biomeKey);
-                      const uint64_t normalKey = captured.normals[layer].getUniqueKey();
-                      biomeKey = XXH64(&normalKey, sizeof(normalKey), biomeKey);
-                      biomeKey = XXH64(
-                        &captured.layerScales[layer], sizeof(Vector2), biomeKey);
-                    }
-                    biomeKey = XXH64(&captured.slopeMin, sizeof(Vector4), biomeKey);
-                    biomeKey = XXH64(&captured.slopeMax, sizeof(Vector4), biomeKey);
-                    biomeKey = XXH64(&captured.slopeBlend, sizeof(Vector4), biomeKey);
-                    biomeKey = XXH64(&captured.overlayMult, sizeof(Vector4), biomeKey);
-                    biomeKey = XXH64(&captured.brightnessFix, sizeof(float), biomeKey);
-                    biomeKey = XXH64(&captured.textureFade, sizeof(Vector4), biomeKey);
-                  }
-                  // 0 means "no biome sets", so never hand it out as a key.
-                  if (biomeKey == 0u)
-                    biomeKey = 1u;
-
-                  SceneManager::registerKenshiTerrainBiomeSets(dcs.materialData, biomeKey, capturedBiomeSets);
-                  dcs.materialData.kenshiTerrainBiomeKey = biomeKey;
-                  dcs.materialData.kenshiTerrainBiomeBlend = TextureRef(blendView);
-                  dcs.materialData.kenshiTerrainBlendChannelMask = blendChannelMask;
-                  // detailBase is objectPos.xz * 0.0002, so recovering objectPos
-                  // costs a 5000x and the biome rect normalises it - exactly the
-                  // TEXCOORD3.zw the vertex shader builds.
-                  dcs.materialData.kenshiTerrainBiomeScale = Vector2(
-                    5000.0f / biomeSizeX, 5000.0f / biomeSizeZ);
-                  dcs.materialData.kenshiTerrainBiomeOffset = Vector2(
-                    -biomeData[0] / biomeSizeX, -biomeData[1] / biomeSizeZ);
-                }
-
-                // Bounded per SHADER, not per event: the first dozen terrain
-                // draws of a session belong to a loading screen and say nothing
-                // about the scene being looked at.
-                {
-                  static std::unordered_map<std::string, uint32_t> sBiomeLogged;
-                  const std::string& psName = terrainPs->GetName();
-                  if (kenshi_telemetry::enabled() && sBiomeLogged.size() < 32u && sBiomeLogged[psName]++ == 0u) {
-                    KENSHI_DIAGNOSTIC_INFO(str::format(
-                      "[D3D11Rtx][terrain-biome] ps=", psName,
-                      " channels=0x", std::hex, blendChannelMask, std::dec,
-                      " extraSets=", additionalSetCount,
-                      " blendMap=t",
-                      blendMapSlot == kNoSlot ? -1 : int32_t(blendMapSlot),
-                      " bound=", blendView != nullptr ? 1 : 0,
-                      " biomeRect=", haveBiomeRect ? 1 : 0,
-                      " complete=", biomeComplete ? 1 : 0,
-                      " biome=[", dcs.materialData.kenshiTerrainBiomeScale.x, ",",
-                      dcs.materialData.kenshiTerrainBiomeScale.y, "]+[",
-                      dcs.materialData.kenshiTerrainBiomeOffset.x, ",",
-                      dcs.materialData.kenshiTerrainBiomeOffset.y, "]"));
-                  }
-                }
-              }
-
-              static uint32_t sKenshiTerrainLogCount = 0;
-              if (kenshi_telemetry::enabled() && sKenshiTerrainLogCount < 8u) {
-                ++sKenshiTerrainLogCount;
-                KENSHI_DIAGNOSTIC_INFO(str::format(
-                  "[D3D11Rtx][terrain-blend] ps=", terrainPs->GetName(),
-                  " layerStack=t", layerStackSlot,
-                  " layers=", layerArrayView->image()->info().numLayers,
-                  " overlay=t", overlaySlot,
-                  " rect=[", overlayData[0], ",", overlayData[1], ",",
-                  overlayData[2], ",", overlayData[3], "]",
-                  " base=[", dcs.materialData.kenshiTerrainDetailScale.x, ",",
-                  dcs.materialData.kenshiTerrainDetailScale.y, "]+[",
-                  dcs.materialData.kenshiTerrainDetailOffset.x, ",",
-                  dcs.materialData.kenshiTerrainDetailOffset.y, "]",
-                  " scales=[", scalesB[0], ",", scalesB[1], "|",
-                  scalesA[0], ",", scalesA[1], "|", scalesA[2], ",", scalesA[3], "|",
-                  scalesB[2], ",", scalesB[3], "|", scalesC[0], ",", scalesC[1], "|",
-                  scalesC[2], ",", scalesC[3], "]",
-                  " slope=[", slopeMin[0], ",", slopeMax[0], ",", slopeBlend[0], "|",
-                  slopeMin[1], ",", slopeMax[1], ",", slopeBlend[1], "]",
-                  " overlayMult=[", overlayMult[0], ",", overlayMult[1], ",",
-                  overlayMult[2], ",", overlayMult[3], "]",
-                  " heightOffset=", dcs.materialData.kenshiTerrainHeightOffset,
-                  " space=", haveWorldOffset ? "world+offset" : "object"));
-              }
-            }
-          }
-        }
-      }
-    }
+    if (!preparedMaterialHit) fillTerrain(dcs);
 
     if (preparedMaterialHit) {
       dcs.materialData = preparedMaterial->second.terrain;
@@ -18614,9 +18904,15 @@ namespace dxvk {
         // the application's UI draw then lands on top of the final image.
         terrain_restore::demand(m_context, terrain_restore::Reason::Injection);
         const auto fogFrame = kenshi_fog::Store::get().capture(GetReflexFrameId());
+        noteInteriorForDirectScene();
+        if (kenshi_direct::front.requested)
+          m_context->EmitCs([direct = kenshi_direct::front](DxvkContext*) mutable {
+            kenshi_direct::worker = std::move(direct);
+          });
         m_context->EmitCs([uiTarget, fogFrame, reflexFrameId = GetReflexFrameId()](DxvkContext* ctx) {
           kenshi_fog::Store::get().publish(fogFrame);
           static_cast<RtxContext*>(ctx)->injectRTX(reflexFrameId, uiTarget);
+          if (kenshi_direct::worker.requested) kenshi_direct::worker = {};
         });
         m_midFrameRtxInjected = true;
 
@@ -20390,6 +20686,11 @@ namespace dxvk {
       const uint64_t dedupeHash = XXH3_64bits(&dedupeKey, sizeof(dedupeKey));
       if (!s_frameSubmittedGeometryKeys.insert(dedupeHash).second) {
         ++s_frameDuplicatePassDraws;
+        // The short way of a character part leaves out a second draw as well. That is no difference between them.
+        if (part.prepared) {
+          const auto brief = makeInstanceDedupeKey(part.prepared->geometryData, part.prepared->transformData.objectToWorld, part.prepared->skinningData);
+          part.duplicate = XXH3_64bits(&brief, sizeof(brief)) == dedupeHash;
+        }
         static uint32_t sDedupeLogCount = 0;
         if (s_onDemandDiagnosticsFramesRemaining > 0u && sDedupeLogCount < 32u) {
           ++sDedupeLogCount;
@@ -20543,6 +20844,8 @@ namespace dxvk {
       | (1u << uint32_t(InstanceCategories::IgnoreTransparencyLayer))
       | (1u << uint32_t(InstanceCategories::SmoothNormals));
     if (s_preparedInstanceBatch && s_preparedInstanceBatch->owner == this
+     && !(kenshi_direct::front.requested && kenshi_direct::front.structures()
+       && kenshi_direct::front.structures()->uses(count))
      && !s_preparedInstanceBatch->submit && instanceTransform != nullptr
      && transitionTelemetrySceneCandidate && count > 6u
      && !capturedExactPositions && !requireExactPositionCapture
@@ -20664,7 +20967,10 @@ namespace dxvk {
       && !dcs.transformData.instancesToObject
       && dcs.geometryData.normalBuffer.defined() && dcs.geometryData.texcoordBuffer.defined()
       && preparedEpoch == prepared_terrain::epoch.load(std::memory_order_relaxed);
-    if (preparedFinalEligible && (s_preparedTerrainCapturesFresh || preparedReference)) {
+    // A mesh is kept from the second frame with the same input on.
+    const bool preparedKeep = preparedFinalEligible && s_preparedTerrainCapturesFresh
+      && (!preparedMesh || prepared_terrain_detail::seenBefore(preparedKey, kenshiGameFrame()));
+    if (preparedFinalEligible && (preparedKeep || preparedReference)) {
       if (dcs.finalizeGeometryHashes()) {
         dcs.finalizeGeometryBoundingBox();
         bool valid = true;
@@ -20684,7 +20990,7 @@ namespace dxvk {
             Logger::err("[PreparedTerrain V700] CPU output mismatch; reuse disabled; original draw retained.");
           }
         }
-        if (valid && s_preparedTerrainCapturesFresh) {
+        if (valid && preparedKeep) {
           const uint64_t nr = prepared_terrain::revision(dcs.geometryData.normalBuffer.buffer().ptr());
           const uint64_t ur = prepared_terrain::revision(dcs.geometryData.texcoordBuffer.buffer().ptr());
           if (nr != UINT64_MAX && ur != UINT64_MAX) {
@@ -20722,15 +21028,31 @@ namespace dxvk {
     const bool nativeSkinRestore = kenshiOgreSkinnedDraw && kenshiOgreObjectSpaceDraw
       && dcs.skinningData.numBones > 0u && !dcs.futureSkinningData.valid();
     if (nativeSkinRestore) terrain_profile::count(terrain_profile::NativeSkinRestore);
-    terrain_restore::commit(m_context,
-      geometrySkyDisabledAtSubmission && (telemetryTerrain || transitionTelemetrySceneCandidate)
+    const bool restorable = geometrySkyDisabledAtSubmission && (telemetryTerrain || transitionTelemetrySceneCandidate)
       && (dcs.getCategoryFlags().raw() & ~batchAllowedCategories) == 0u
       && !capturedExactPositions && !dcs.futureSkinningData.valid()
       && (dcs.skinningData.numBones == 0u || nativeSkinRestore) && !dcs.materialData.blendMode.enableBlending
       && (dcs.materialData.kenshiBloodMode == 0u || nativeSkinRestore) && !geometryCacheOnlySceneSubmit
-      && !dcs.transformData.offscreenRenderTarget,
-      m_allowNativeRasterForCurrentDraw);
+      && !dcs.transformData.offscreenRenderTarget;
+    if (part.shader != nullptr && nativeSkinRestore)
+      FinishKenshiPart(part, dcs, params, geometrySkyDisabledAtSubmission && transitionTelemetrySceneCandidate
+        && !capturedExactPositions && !geometryCacheOnlySceneSubmit && !dcs.testCategoryFlags(InstanceCategories::Sky)
+        && !dcs.transformData.offscreenRenderTarget && !dcs.transformData.usedViewportFallbackProjection
+        && !dcs.transformData.cameraRelativeView && !dcs.transformData.exactReplacementCamera
+        && !dcs.transformData.instancesToObject && isIdentityExact(dcs.transformData.objectToWorld)
+        && !isIdentityExact(dcs.transformData.worldToView), restorable);
+    terrain_restore::commit(m_context, restorable, m_allowNativeRasterForCurrentDraw);
     terrain_profile::count(terrain_profile::Accepted);
+    // Attribute the already measured inclusive bridge interval exactly once.
+    // Rigid candidates can still include movable objects and save-dependent meshes.
+    if (terrainCpuDraw.armed && !telemetryTerrain) {
+      using namespace terrain_profile;
+      terrainCpuDraw.attribution=directFamily() ? LandscapeTime
+        : (kenshiOgreSkinnedDraw || dcs.skinningData.numBones || dcs.futureSkinningData.valid()) ? SkinnedTime
+        : (!transitionTelemetrySceneCandidate || dcs.materialData.blendMode.enableBlending
+          || dcs.transformData.offscreenRenderTarget || capturedExactPositions || !dcs.zWriteEnable) ? OtherTime
+        : instanceTransform ? InstancedTime : RigidTime;
+    }
     terrain_profile::Scope terrainCpuEnqueue(terrain_profile::Stage::Enqueue);
     material_probe_front::record(materialProbeEmit, m_context->m_state, dcs, nullptr);
     // The bounding-box future is consumed once and its result retained in dcs.
@@ -21010,6 +21332,7 @@ namespace dxvk {
     }
     material_probe_front::endFrame();
     native_origin::published = false;
+    kenshi_direct::front.requested = false;
     const bool optionalDiagnostics = terrain_profile::diagnosticsEnabled();
     if (optionalDiagnostics) {
       ONCE(KENSHI_DIAGNOSTIC_INFO("[PreparedTerrain V704] harvestedLightingIndependent=15 lifetimeRevisionRegistry=1 uniqueResourceVersions=1 verificationDefault=0"));
@@ -21130,7 +21453,16 @@ namespace dxvk {
     // V840: the OGRE shadow check follows the same unclamped SkyX sun as Remix.
     kenshi_culling::setShadowLight(s_kenshiSunDirValid, s_kenshiSunDir);
     const bool telemetryCameraValid = s_kenshiOgreSameFrameCamera.owner == this
-      && s_kenshiOgreSameFrameCamera.frame == m_context->m_device->getCurrentFrameId();
+      && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame();
+    if (m_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+      const auto& origin = native_origin::lastPublished;
+      const Matrix4& view = s_kenshiOgreSameFrameCamera.worldToView;
+      float camera[3];
+      for (uint32_t c = 0; c < 3; ++c)
+        camera[c] = origin.origin[c] - (view[c][0] * view[3][0] + view[c][1] * view[3][1] + view[c][2] * view[3][2]);
+      followKenshiHills(s_kenshiBoundedInstanceCulling && KenshiOptions::kenshiHideBehindHills() && RtxOptions::enableRaytracing()
+        && !m_userSafeCaptureBaseline, telemetryCameraValid && origin.valid ? camera : nullptr);
+    }
     uint64_t telemetryCameraHash = 0;
     if (kenshi_telemetry::enabled() && telemetryCameraValid) {
       telemetryCameraHash = XXH3_64bits(&s_kenshiOgreSameFrameCamera.worldToView, sizeof(Matrix4));
@@ -21150,6 +21482,18 @@ namespace dxvk {
     kenshi_fault::memory(m_context->m_device.ptr(),m_context->m_device->getCurrentFrameId());
     uint64_t timedProfileId = 0;
     const auto timedProfileAction = terrain_profile::pollTimedCapture(telemetryCameraValid, timedProfileId);
+    if (timedProfileAction == terrain_profile::TimedAction::Start ||
+        timedProfileAction == terrain_profile::TimedAction::Stop) {
+      static thread_local DxvkStatCounters previous;
+      const auto stats=m_context->m_device->getStatCounters();
+      if (timedProfileAction == terrain_profile::TimedAction::Start) previous=stats;
+      else {
+        const auto delta=[&](DxvkStatCounter c){ return stats.getCtr(c)-previous.getCtr(c); };
+        KENSHI_DIAGNOSTIC_INFO(str::format("[DirectWait V879] capture=",timedProfileId,
+          " csSyncUs=",delta(DxvkStatCounter::CsSyncTicks)," gpuSyncUs=",delta(DxvkStatCounter::GpuSyncTicks),
+          " queueIdleUs=",delta(DxvkStatCounter::GpuIdleTicks)));
+      }
+    }
     if (timedProfileAction == terrain_profile::TimedAction::Armed) {
       transform_cpu::arm();
       m_context->EmitCs([](DxvkContext*) {
@@ -21226,7 +21570,7 @@ namespace dxvk {
       }
       terrain_profile::beginTimedLane(timedProfileId);
       KENSHI_DIAGNOSTIC_INFO(str::format("[TerrainCPU V705] start capture=", timedProfileId,
-        " durationSeconds=20 preparedReuse=", prepared_terrain::enabled.load(), " bypass=0"));
+        " durationSeconds=",terrain_profile::comparison.step ? 10 : 20," preparedReuse=", prepared_terrain::enabled.load(), " bypass=0"));
       m_context->EmitCs([timedProfileId](DxvkContext*) {
         terrain_profile::beginTimedLane(timedProfileId);
       });
@@ -21279,7 +21623,7 @@ namespace dxvk {
         const uint32_t frameId = m_context->m_device->getCurrentFrameId();
         const bool cameraUsable =
              s_kenshiOgreSameFrameCamera.owner == this
-          && s_kenshiOgreSameFrameCamera.frame == frameId;
+          && s_kenshiOgreSameFrameCamera.frame == kenshiGameFrame();
 
         if (cameraUsable) {
           const Matrix4 gameViewProj = s_kenshiOgreSameFrameCamera.viewToProjection

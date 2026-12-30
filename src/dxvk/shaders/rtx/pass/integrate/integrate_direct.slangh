@@ -195,7 +195,10 @@ void integrate_direct_pass(uvec2 threadIndex)
     if (cb.shadowTerminatorEnableOffset)
     {
       // NOTE: can't be inside 'deserializeInteractions', as 'sampleAndStoreIndirectRayPathSample' stores data for other passes
-      minimalSurfaceInteraction.shadowTerminatorOffset = SharedTerminatorFix[threadIndex];
+      const vec2 terminatorFix = SharedTerminatorFix[threadIndex];
+      minimalSurfaceInteraction.shadowTerminatorOffset = terminatorFix.x;
+      minimalSurfaceInteraction.shadowTerminatorReach = terminatorFix.y;
+      minimalSurfaceInteraction.shadowTerminatorSurfaceIndex = SharedSurfaceIndex[threadIndex];
     }
 #endif
 

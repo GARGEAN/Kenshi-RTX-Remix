@@ -329,8 +329,27 @@ namespace dxvk {
     uint32_t s_kenshiProfileLayout = 0;
   }
 
+  // Kenshi's own light list says which lights exist and are on, so nothing about their lifetime is inferred: what
+  // a complete set leaves out is gone in that frame, before the similar-light matching below can keep it.
+  namespace {
+    bool s_kenshiLightsComplete = false;
+    uint32_t s_kenshiLightsFrame = ~0u;
+  }
+
+  void LightManager::beginKenshiLights(bool complete) {
+    s_kenshiLightsComplete = complete;
+    s_kenshiLightsFrame = m_device->getCurrentFrameId();
+  }
+
   void LightManager::kenshiLightSweep(RtCamera& camera) {
     ScopedCpuProfileZone();
+
+    if (s_kenshiLightsComplete && m_device->getCurrentFrameId() - s_kenshiLightsFrame < 100u) {
+      s_kenshiProfileLayout = kenshi_light_profiles::layoutGeneration();
+      kenshi_light_ac::retained.clear();
+      kenshi_light_ac::states.clear();
+      return;
+    }
 
     // DX11_V849_KENSHI_LIGHT_PROFILES. A Light Types shape or Solo change made this
     // frame's Kenshi lights under new identities, or left a type out. Drop every
@@ -526,6 +545,17 @@ namespace dxvk {
 
   void LightManager::dynamicLightMatching() {
     ScopedCpuProfileZone();
+    const uint32_t currentFrame = m_device->getCurrentFrameId();
+    if (s_kenshiLightsFrame == currentFrame) {
+      if (!m_lightDebugUILock.owns_lock())
+        m_lightDebugUILock.lock();
+      for (auto it = m_lights.begin(); it != m_lights.end();) {
+        const RtLight& light = it->second;
+        const bool gone = light.getLightAntiCullingType() == RtLightAntiCullingType::GameLight
+          && light.getSphereLightReplacementOriginalRadius() > 0.0f && light.getFrameLastTouched() != currentFrame;
+        it = gone ? m_lights.erase(it) : std::next(it);
+      }
+    }
     // Try match up any stragglers now we have the full light list this frame.
     for (auto it = m_lights.cbegin(); it != m_lights.cend(); ) {
       const RtLight& light = it->second;
@@ -955,8 +985,11 @@ namespace dxvk {
 
     if (carryKenshiRadius) {
       rtLight.cacheLightReplacementAntiCullingProperties(kenshiOrigin, kenshiCullRadius);
-      added = addLight(rtLight, RtLightAntiCullingType::GameLight);
-      if (added != nullptr)
+      const bool identified = s_kenshiLightsComplete && s_kenshiLightsFrame == m_device->getCurrentFrameId();
+      added = addLight(rtLight, RtLightAntiCullingType::GameLight, identified);
+      if (added != nullptr && identified)
+        added->isStaticCount = 0;
+      else if (added != nullptr)
         kenshi_light_ac::observe(rtLight.getTransformedHash(), rtLight, kenshiOrigin, kenshiCullRadius,
           m_device->getCurrentFrameId());
     } else if (RtxOptions::AntiCulling::isLightAntiCullingEnabled() && type == DX11_LIGHT_POINT) {
@@ -980,7 +1013,7 @@ namespace dxvk {
     }
   }
 
-  RtLight* LightManager::addLight(const RtLight& rtLight, const RtLightAntiCullingType antiCullingType) {
+  RtLight* LightManager::addLight(const RtLight& rtLight, const RtLightAntiCullingType antiCullingType, bool identified) {
     if (!m_lightDebugUILock.owns_lock()) {
       // As addLight can actually erase old lights, we need to lock the mutex starting from the first call each frame.
       m_lightDebugUILock.lock();
@@ -1026,7 +1059,7 @@ namespace dxvk {
       //  Try find a similar light
       std::optional<decltype(m_lights)::iterator> similarLight;
       float bestSimilarity = kNotSimilar;
-      for (auto similarLightIterator = m_lights.begin(); similarLightIterator != m_lights.end(); ++similarLightIterator) {
+      for (auto similarLightIterator = m_lights.begin(); !identified && similarLightIterator != m_lights.end(); ++similarLightIterator) {
         const RtLight& light = similarLightIterator->second;
         if (light.getPrimInstanceOwner().getReplacementInstance() != nullptr) {
           // lights that are part of a replacement should not be considered.

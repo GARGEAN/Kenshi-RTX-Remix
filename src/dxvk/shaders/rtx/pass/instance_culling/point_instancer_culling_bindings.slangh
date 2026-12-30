@@ -30,9 +30,17 @@
 layout(binding = POINT_INSTANCER_CULLING_BINDING_CONSTANTS)
 ConstantBuffer<PointInstancerCullingConstants> cb;
 
-// Input: all instance-to-object transforms (float4x4, column-major)
+// Input: one entry per batch, ordered by firstInstance
+layout(binding = POINT_INSTANCER_CULLING_BINDING_BATCHES)
+StructuredBuffer<PointInstancerBatchArgs> batches;
+
+// Input: instance-to-object transforms of all batches (float4x4, column-major)
 layout(binding = POINT_INSTANCER_CULLING_BINDING_TRANSFORMS_INPUT)
 StructuredBuffer<float4x4> inputTransforms;
+
+// Input: numbers of transforms, for the batches that do not draw all of them
+layout(binding = POINT_INSTANCER_CULLING_BINDING_PLACES)
+StructuredBuffer<uint> places;
 
 // Output: direct write into the TLAS VkAccelerationStructureInstanceKHR buffer
 layout(binding = POINT_INSTANCER_CULLING_BINDING_INSTANCE_BUFFER)

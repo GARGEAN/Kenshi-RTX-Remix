@@ -211,6 +211,10 @@ public:
   const std::vector<Rc<DxvkSampler>>& getSamplerTable() const { return m_samplerCache.getObjectTable(); }
   const std::vector<RaytraceBuffer>& getBufferTable() const { return m_bufferCache.getObjectTable(); }
 
+  // Generated Kenshi world. See rtx_kenshi_scene.inl.
+  void submitKenshiDirectScene(Rc<DxvkContext> ctx);
+  static void setKenshiMaterialColour(LegacyMaterialData& material, const TextureRef& colour);
+
   static void registerKenshiTerrainNormals(
     LegacyMaterialData& materialData,
     const std::array<TextureRef, LegacyMaterialData::kKenshiTerrainLayerCount>& normalTextures,
@@ -388,6 +392,9 @@ public:
   static Vector3 sceneToWorldOrientedVector(const Vector3& sceneVector);
 
   void addLight(const Dx11LightDesc& light);
+  // All of Kenshi's lights that are on, from the game's own list. Every Kenshi light not among them goes out
+  // this frame. Not complete: the list is no longer in use, and lights come from the drawn light volumes again.
+  void setKenshiLights(const std::vector<Dx11LightDesc>& lights, bool complete);
 
   const CameraManager& getCameraManager() const { return m_cameraManager; }
   CameraManager& getCameraManager() { return m_cameraManager; }

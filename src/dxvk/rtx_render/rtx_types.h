@@ -127,6 +127,7 @@ struct ReplacementInstance {
     XXH64_hash_t vertexPositionHash;
     Vector3 worldPos;
     Matrix4 transform;
+    uint64_t kenshiPart = 0; // the game's own reference to a character part
   };
 
   ReplacementInstance() = delete;
@@ -188,6 +189,7 @@ struct ReplacementInstance {
   // Stored as raw bits because CategoryFlags is defined later in this file.
   uint32_t categoryFlags = 0;
   bool isSkinned = false;
+  uint64_t kenshiPart = 0; // the part this was last seen as, see LookupKey
 
   // When true, the aggregate object-space bounding boxes (geometryBoundingBox,
   // lightBoundingBox) will be recomputed from the replacement mesh/light data
@@ -785,6 +787,10 @@ struct DrawCallState {
 
   // Uses programmamble VS/PS
   bool usesVertexShader = false, usesPixelShader = false;
+  bool kenshiDirectFamily = false; // Retire old captures on direct takeover, even off camera.
+  bool kenshiCameraOnly = false;   // Replaced by the direct scene, but still tells where the camera is.
+  bool kenshiOtherMesh = false;    // has the index count and pose of a part of the direct scene, but is not that part.
+  uint64_t kenshiPart = 0;         // the game's own reference to a character part, 0 if not known.
 
   // DX11_V225: D3D11/DXGI shader-model version recorded by the DX11 layer.
   // Contains valid values only if usesVertex/PixelShader is set.

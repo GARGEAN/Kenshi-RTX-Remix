@@ -1,0 +1,69 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// This software contains source code provided by NVIDIA Corporation.
+
+#ifndef HASH_GRID_ENABLE_64_BIT_ATOMICS
+#define HASH_GRID_ENABLE_64_BIT_ATOMICS 1
+#endif
+#ifndef SHARC_UPDATE
+#define SHARC_UPDATE 0
+#endif
+#ifndef SHARC_QUERY
+#define SHARC_QUERY 0
+#endif
+#ifndef SHARC_ENABLE_GLSL
+#define SHARC_ENABLE_GLSL 0
+#endif
+#ifndef SHARC_ENABLE_RESPONSIVE_LIGHTING
+#define SHARC_ENABLE_RESPONSIVE_LIGHTING 0
+#endif
+#ifndef SHARC_ENABLE_SH_ENCODING
+#define SHARC_ENABLE_SH_ENCODING 0
+#endif
+#ifndef SHARC_ENABLE_FADE_ACCELERATION
+#define SHARC_ENABLE_FADE_ACCELERATION 0
+#endif
+#ifndef SHARC_SEPARATE_EMISSIVE
+#define SHARC_SEPARATE_EMISSIVE 1
+#endif
+// The SDK's own resampling stays off, because sharcTryResample (sharc_integrator_hooks.slangh) does it.
+// The update therefore takes feedback from the cache it fills, and cells carry light from unlimited bounces.
+#ifndef SHARC_ENABLE_CACHE_RESAMPLING
+#define SHARC_ENABLE_CACHE_RESAMPLING 0
+#endif
+#ifndef SHARC_PROPAGATION_DEPTH
+#define SHARC_PROPAGATION_DEPTH 8
+#endif
+// A runtime value, because the right floor depends on how fast the camera reveals new geometry.
+// It expands at the SDK's comparison sites, all of which are compiled where sharcArgs is in scope.
+// The lookups (query, and the update's cache resampling) use the SDK default of 0, as upstream does.
+// The resolve's adjacent-level blend, compiled with neither stage defined, keeps minSampleCount,
+// and so does the deposit ceiling, which reads it directly.
+#ifndef SHARC_SAMPLE_NUM_THRESHOLD
+#define SHARC_SAMPLE_NUM_THRESHOLD ((SHARC_QUERY || SHARC_UPDATE) ? 0u : sharcArgs.minSampleCount)
+#endif
+
+// The SDK is the unmodified submodules/sharc (NVIDIA-RTX/SHARC 1.8.3), found through the
+// submodules include path.
+#include "sharc/include/SharcCommon.h"

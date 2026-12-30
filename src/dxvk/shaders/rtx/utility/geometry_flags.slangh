@@ -25,6 +25,15 @@
 #include "rtx/concept/ray_portal/ray_portal.slangh"
 #include "rtx/utility/packing.slangh"
 
+// The object mask for light that reaches a surface over others or from the
+// sky. For a building that is cut open it leaves out the hidden floors, which
+// only stop direct light there. See primaryRayMaskToObjectMask.
+uint8_t indirectObjectMask(uint8_t objectMask)
+{
+  const uint8_t dynamic = objectMask & OBJECT_MASK_ALL_DYNAMIC;
+  return (dynamic & OBJECT_MASK_ALL_PLAYER_MODEL) == OBJECT_MASK_PLAYER_MODEL ? uint8_t(dynamic & ~OBJECT_MASK_ALL_PLAYER_MODEL) : dynamic;
+}
+
 struct GeometryFlags
 {
   uint16_t _encodedFlags;

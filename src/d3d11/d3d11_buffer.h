@@ -159,6 +159,7 @@ namespace dxvk {
     // content cookie), so keeping it costs one copy of the index buffer and no
     // GPU readback, no stall, and no change to how the buffer is used.
     void SetIndexShadow(const void* data, size_t bytes) {
+      if (m_own) return; // filled in place already
       m_indexShadow.resize(bytes);
       std::memcpy(m_indexShadow.data(), data, bytes);
       prepared_terrain::written(this);
@@ -170,7 +171,7 @@ namespace dxvk {
     // Costs one memcpy of data already in system memory; no readback. The shadow is sized to the
     // whole buffer on first touch, so partial updates work and GetIndexShadow bounds-checks queries.
     void UpdateIndexShadow(size_t offset, const void* data, size_t bytes) {
-      if (data == nullptr || bytes == 0)
+      if (data == nullptr || bytes == 0 || m_own)
         return;
       if (!(m_desc.BindFlags & D3D11_BIND_INDEX_BUFFER))
         return;
@@ -205,24 +206,26 @@ namespace dxvk {
     // was never shadowed at all, which is a different failure from "shadowed
     // but the requested range falls outside it".
     size_t GetIndexShadowSize() const {
+      if (m_own) return m_filled && (m_desc.BindFlags & D3D11_BIND_INDEX_BUFFER) ? m_desc.ByteWidth : 0;
       return m_indexShadow.size();
     }
 
     // Returns nullptr when no shadow exists or the requested range is not fully
     // covered - callers must treat that exactly like an unreadable buffer.
     const void* GetIndexShadow(VkDeviceSize offset, VkDeviceSize bytes) const {
-      if (m_indexShadow.empty() || bytes == 0)
+      const size_t size = GetIndexShadowSize();
+      if (!size || bytes == 0)
         return nullptr;
-      if (offset > m_indexShadow.size() || bytes > m_indexShadow.size() - offset)
+      if (offset > size || bytes > size - offset)
         return nullptr;
-      return m_indexShadow.data() + offset;
+      return (m_own ? m_own : m_indexShadow.data()) + offset;
     }
 
     // Vertex shadow: the index-shadow mechanism for POSITION data. Its consumer is the object-space
     // bounding box anti-culling needs; Kenshi's vertex buffers are device-local, so posBuffer.mapPtr()
     // is null. Without a box, anti-culling cannot keep an object alive once the game stops drawing it.
     void UpdateVertexShadow(size_t offset, const void* data, size_t bytes) {
-      if (data == nullptr || bytes == 0)
+      if (data == nullptr || bytes == 0 || m_own)
         return;
       if (!(m_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER))
         return;
@@ -230,11 +233,11 @@ namespace dxvk {
       // Same ceiling and reasoning as the index path.
       constexpr size_t kMaxVertexShadowBytes = 32ull << 20;
       const size_t bufferSize = m_desc.ByteWidth;
-      if (bufferSize == 0 || bufferSize > kMaxVertexShadowBytes)
-        return;
       if (offset > bufferSize || bytes > bufferSize - offset)
         return;
+      if (bufferSize > kMaxVertexShadowBytes) return;
 
+      if (offset < m_vertexStart.size()) m_vertexStart.clear();
       if (m_vertexShadow.size() < bufferSize)
         m_vertexShadow.resize(bufferSize, 0);
       std::memcpy(m_vertexShadow.data() + offset, data, bytes);
@@ -243,16 +246,79 @@ namespace dxvk {
     }
 
     const void* GetVertexShadow(size_t offset, size_t bytes) const {
-      if (m_vertexShadow.empty() || bytes == 0)
+      const size_t size = GetVertexShadowSize();
+      if (!size || bytes == 0)
         return nullptr;
-      if (offset > m_vertexShadow.size() || bytes > m_vertexShadow.size() - offset)
+      if (offset > size || bytes > size - offset)
         return nullptr;
-      return m_vertexShadow.data() + offset;
+      return (m_own ? m_own : m_vertexShadow.data()) + offset;
     }
 
     size_t GetVertexShadowSize() const {
-      return m_vertexShadow.size();
+      if (m_own) return m_filled && (m_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) ? m_desc.ByteWidth : 0;
+      return m_vertexShadow.size()==m_desc.ByteWidth ? m_vertexShadow.size() : 0;
     }
+
+    // OGRE's instanced mesh buffers are filled by GPU copy, so their contents
+    // never pass the CPU. The first vertices are kept to tell which mesh it is,
+    // and only for that: a complete copy would change what these draws are
+    // given.
+    static constexpr size_t kVertexStartBytes = 1536;
+    void SetVertexStart(const void* data, size_t bytes) {
+      m_vertexStart.clear();
+      if (data != nullptr) m_vertexStart.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + std::min(bytes, kVertexStartBytes));
+    }
+
+    // What is known of the vertices from there on, and how many bytes of it.
+    const void* GetVertexStart(size_t offset, size_t& bytes) const {
+      if (offset < m_vertexStart.size()) {
+        bytes = m_vertexStart.size() - offset;
+        return m_vertexStart.data() + offset;
+      }
+      const size_t size = m_vertexStart.empty() ? GetVertexShadowSize() : 0;
+      bytes = offset < size ? size - offset : 0;
+      return bytes ? GetVertexShadow(offset, bytes) : nullptr;
+    }
+
+    // A mesh kept in system memory is its own CPU copy. The game fills a buffer
+    // before its first draw, and until then nothing on the GPU reads it, so
+    // writes can go straight in. Later writes use a separate copy that the GPU
+    // copies in order. Returns false if the caller has to do both.
+    bool WriteInPlace(size_t offset, const void* data, size_t bytes) {
+      if (!m_own) return false;
+      const size_t size = m_desc.ByteWidth;
+      if (m_drawn || data == nullptr || offset > size || bytes > size - offset) {
+        SeparateCopy();
+        return false;
+      }
+      std::memcpy(m_own + offset, data, bytes);
+      m_filled = true;
+      if (m_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) ++m_vertexShadowRevision;
+      prepared_terrain::written(this);
+      return true;
+    }
+
+    // At creation, instead of recording a clear or an upload.
+    bool InitInPlace(const void* data) {
+      if (!m_own) return false;
+      if (data != nullptr) return WriteInPlace(0, data, m_desc.ByteWidth);
+      std::memset(m_own, 0, m_desc.ByteWidth);
+      return true;
+    }
+
+    void SeparateCopy() {
+      if (!m_own) return;
+      if (m_filled && (m_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER)) m_vertexShadow.assign(m_own, m_own + m_desc.ByteWidth);
+      if (m_filled && (m_desc.BindFlags & D3D11_BIND_INDEX_BUFFER)) m_indexShadow.assign(m_own, m_own + m_desc.ByteWidth);
+      m_own = nullptr;
+    }
+
+    // The GPU may read it from now on.
+    void MarkDrawn() { m_drawn = true; }
+
+    // What the CPU sees in a mapped buffer lags behind once the GPU writes it.
+    void MarkGpuWritten() { m_gpuWritten = true; }
+    bool IsGpuWritten() const { return m_gpuWritten; }
 
     uint64_t GetVertexShadowRevision() const {
       return m_vertexShadowRevision;
@@ -297,7 +363,10 @@ namespace dxvk {
 
     // Kept for the life of the buffer: one buffer serves many draws at different offsets.
     std::vector<uint8_t>          m_vertexShadow;
+    std::vector<uint8_t>          m_vertexStart;
     uint64_t                      m_vertexShadowRevision = 0;
+    uint8_t*                      m_own = nullptr; // the buffer's own memory while it serves as the copy
+    bool                          m_filled = false, m_drawn = false, m_gpuWritten = false;
     // Owned by the source buffer: no stale pointer identity or retained resource.
     std::unique_ptr<terrain_bounds::Cache> m_kenshiTerrainBoundsCache;
 

@@ -97,11 +97,15 @@ namespace camera_recipe {
       + combined[1][3]*combined[1][3] + combined[2][3]*combined[2][3]);
     if (!std::isfinite(length) || length < 1.e-5f) return false;
     combined = combined * (1.0f / length);
-    // Tighter than existing recomposition tolerance; invalid proofs use the full path.
+    // Tighter than the existing recomposition tolerance; invalid proofs use the full path. The last column is a
+    // position, so its rounding depends on the draw's and the camera's place, not on the size of the one element.
+    // Right after loading a save its x is near 0, where rounding alone would fail every proof.
+    const float position = std::max({ 200.0f, std::abs(reference[3][0]), std::abs(reference[3][1]),
+      std::abs(reference[3][2]), std::abs(reference[3][3]) });
     for (uint32_t col = 0; col < 4; ++col)
       for (uint32_t row = 0; row < 4; ++row)
-        if (!std::isfinite(reference[col][row]) || std::abs(combined[col][row] - reference[col][row])
-          > 0.0001f * std::max(1.0f, std::abs(reference[col][row]))) return false;
+        if (!std::isfinite(reference[col][row]) || !(std::abs(combined[col][row] - reference[col][row])
+          <= 0.0001f * (col == 3 ? position : std::max(1.0f, std::abs(reference[col][row]))))) return false;
     return true;
   }
 }

@@ -144,7 +144,7 @@ namespace dxvk {
         return label;
       }
 
-      void classify(const Dx11LightDesc& light, std::string& key, std::string& label, bool& spot) {
+      void classify(const Dx11LightDesc& light, std::string& key, bool& spot) {
         spot = light.Type == DX11_LIGHT_SPOT;
         const auto byte = [](float c) {
           return static_cast<uint8_t>(std::lround(std::min(std::max(c, 0.0f), 1.0f) * 255.0f));
@@ -172,13 +172,11 @@ namespace dxvk {
 
         if (best < kRecordCount) {
           key = recordKeys()[best];
-          label = labelFor(key);
           return;
         }
         // Not a stock record (a mod, or one not met before): its own type, still
         // editable, keyed the same way.
         key = groupKey(spot, r, g, b, inner, outer);
-        label = "Unknown " + key;
       }
 
       std::string trim(const std::string& text) {
@@ -289,13 +287,13 @@ namespace dxvk {
       if (frame != s_frame)
         beginFrame(frame);
 
-      std::string key, label;
+      std::string key;
       bool spot = false;
-      classify(light, key, label, spot);
+      classify(light, key, spot);
 
       TypeState& type = s_types[key];
       if (type.label.empty()) {
-        type.label = label;
+        type.label = labelFor(key);
         type.spot = spot;
       }
       if (type.frame != frame) {

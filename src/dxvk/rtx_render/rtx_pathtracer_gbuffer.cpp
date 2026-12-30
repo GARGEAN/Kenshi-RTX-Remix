@@ -61,6 +61,8 @@
 #include <rtx_shaders/gbuffer_psr_material_rayPortal_closesthit_wboit.h>
 #include <rtx_shaders/gbuffer_psr_nrc_material_opaque_translucent_closesthit_wboit.h>
 #include <rtx_shaders/gbuffer_psr_nrc_material_rayPortal_closesthit_wboit.h>
+#include <rtx_shaders/gbuffer_cutout_anyHit.h>
+#include <rtx_shaders/gbuffer_psr_cutout_anyHit.h>
 
 #include "dxvk_scoped_annotation.h"
 #include "rtx_context.h"
@@ -169,6 +171,12 @@ namespace dxvk {
     };
 
     class GbufferClosestHitShader : public ManagedShader {
+
+      BEGIN_PARAMETER()
+      END_PARAMETER()
+    };
+
+    class GbufferAnyHitShader : public ManagedShader {
 
       BEGIN_PARAMETER()
       END_PARAMETER()
@@ -923,7 +931,11 @@ namespace dxvk {
 
       shaders.addGeneralShader(getGbufferTraceRayGenShader(rayGenKey));
       shaders.addGeneralShader(getGbufferMissShader(passKey));
-      shaders.addHitGroup(getGbufferClosestHitShader(closestHitKey), nullptr, nullptr);
+      // Cutouts tested while the ray travels
+      const Rc<DxvkShader> anyHit = isPSRPass
+        ? GET_SHADER_VARIANT(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, GbufferAnyHitShader, gbuffer_psr_cutout_anyHit)
+        : GET_SHADER_VARIANT(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, GbufferAnyHitShader, gbuffer_cutout_anyHit);
+      shaders.addHitGroup(getGbufferClosestHitShader(closestHitKey), anyHit, nullptr);
       shaders.debugName = isPSRPass ? "GBuffer PSR TraceRay (RGS)" : "GBuffer TraceRay (RGS)";
     }
 

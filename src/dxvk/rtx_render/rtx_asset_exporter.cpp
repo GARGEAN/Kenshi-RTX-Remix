@@ -22,6 +22,7 @@
 #include "rtx_asset_exporter.h"
 #include "rtx_types.h"
 #include "rtx_context.h"
+#include "rtx_kenshi_residency.h"
 #include "../../util/sync/sync_signal.h"
 #include "../../util/util_threadpool.h"
 #include "../dxvk_device.h"
@@ -106,6 +107,16 @@ namespace dxvk {
 
   void AssetExporter::exportImage(Rc<DxvkContext> ctx, const std::string& filename, Rc<DxvkImage> image, bool thumbnail/* = false*/) {
     ScopedCpuProfileZone();
+    if (image->stored()) {
+      DxvkImageViewCreateInfo whole;
+      whole.type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+      whole.format = image->info().format;
+      whole.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+      whole.aspect = image->formatInfo()->aspectMask;
+      whole.numLevels = image->info().mipLevels;
+      whole.numLayers = image->info().numLayers;
+      image = kenshi_residency::view(ctx, ctx->getDevice()->createImageView(image, whole), true)->image();
+    }
     // NOTE: Should use a mutex here...
     {
       std::lock_guard lock(m_readbackSignalMutex);

@@ -28,8 +28,13 @@
 #include <vector>
 
 #include "rtx_asset_replacer.h"
+#include "rtx_asset_data_manager.h"
+#include "rtx_kenshi_scene.h"
+#include "rtx_kenshi_direct.h"
+#include "rtx_kenshi_ranges.h"
 #include "rtx_scene_manager.h"
 #include "../../util/util_kenshi_origin.h"
+#include "../../util/util_kenshi_camera_audit.h"
 #include "../../util/util_kenshi_material_probe.h"
 #include "../../util/util_kenshi_fault.h"
 #include "../../util/util_kenshi_terrain_profile.h"
@@ -41,8 +46,10 @@
 #include "rtx_context.h"
 #include "rtx_options.h"
 #include "rtx_kenshi_options.h"
+#include "rtx_kenshi_terrain_options.h"
 #include "rtx_kenshi_flicker_trace.h"
 #include "rtx_kenshi_light_profiles.h"
+#include "rtx_kenshi_light_list.h"
 #include <map>
 #include <iomanip>
 #include "rtx_terrain_baker.h"
@@ -67,6 +74,11 @@
 #include "vulkan/vulkan_core.h"
 
 #include "rtx_game_capturer.h"
+#include "rtx_kenshi_residency.h"
+#include "rtx_kenshi_armour.h"
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include "rtx_matrix_helpers.h"
 #include "dxvk_scoped_annotation.h"
 #include "rtx_lights_data.h"
@@ -86,6 +98,8 @@ namespace {
 
 namespace dxvk {
 
+  #include "rtx_kenshi_scene.inl"
+  #include "rtx_kenshi_weapons.inl"
   #include "rtx_opaque_preparation.inl"
   #include "rtx_terrain_origin_history.inl"
   #include "rtx_kenshi_terrain_probe.inl"
@@ -452,6 +466,7 @@ namespace dxvk {
 
   void SceneManager::clear(Rc<DxvkContext> ctx, bool needWfi, bool preserveBuiltOmms) {
     m_accelManager.logMemoryOwnership(m_drawCallCache, "clear-before", true);
+    kenshi_scene::cleared(this);
     if (terrain_origin::history.owner == this)
       terrain_origin::history = terrain_origin::State{};
     kenshi_fault::add(kenshi_fault::SceneReset,m_device->getCurrentFrameId(),needWfi);
@@ -541,6 +556,9 @@ namespace dxvk {
   }
 
   void SceneManager::onDestroy() {
+    kenshi_scene::reset(this);
+    kenshi_residency::clear();
+    kenshi_weapons::clear();
     terrain_probe_gpu::destroy(m_device);
     m_accelManager.onDestroy();
     if (m_opacityMicromapManager) {
@@ -1443,6 +1461,17 @@ namespace dxvk {
   void SceneManager::submitDrawState(Rc<DxvkContext> ctx, const DrawCallState& input, const MaterialData* overrideMaterialData, bool geometryCacheOnly) {
     ScopedCpuProfileZone();
     terrain_audit::draw(m_device->getCurrentFrameId(), 1, input, 0, 0, input.getTransformData().objectToWorld);
+    // Grass patches past their own range, measured to the nearest edge.
+    if (const float range = KenshiOptions::kenshiGrassRange(); range > 0.f
+        && input.programmableVertexShaderBytecodeHash == 0x14def5ed9060220aull && input.getGeometryData().boundingBox.isValid()) {
+      const auto& box = input.getGeometryData().boundingBox;
+      const Matrix4& world = input.getTransformData().objectToWorld;
+      const Vector3 centre = box.getTransformedCentroid(world);
+      const auto& eye = getCamera().getPosition();
+      const float radius = .5f * length(box.maxPos - box.minPos) * length(world[0].xyz());
+      const float dx = centre.x - float(eye.x), dz = centre.z - float(eye.z);
+      if (std::sqrt(dx * dx + dz * dz) - radius > range) return;
+    }
     if (m_bufferCache.getTotalCount() >= kBufferCacheLimit && m_bufferCache.getActiveCount() >= kBufferCacheLimit) {
       ONCE(Logger::info("[RTX-Compatibility-Info] This application is pushing more unique buffers than is currently supported - some objects may not raytrace."));
       return;
@@ -1593,6 +1622,7 @@ namespace dxvk {
       }
     }
 
+    kenshi_scene::lastSubmitted = replacementInstance;
     replacementInstance->frameLastSeen = m_device->getCurrentFrameId();
     replacementInstance->categoryFlags = input.getCategoryFlags().raw();
     replacementInstance->isSkinned = input.getSkinningState().numBones > 0;
@@ -1803,7 +1833,7 @@ namespace dxvk {
     renderMaterialData.setKenshiColor1(input.getMaterialData().kenshiColor1);
     renderMaterialData.setKenshiColor2(input.getMaterialData().kenshiColor2);
     renderMaterialData.setKenshiColorMaskTexture(
-      input.getMaterialData().colorTextures[1]);
+      kenshi_weapons::maskOf(input.getMaterialData()));
     renderMaterialData.setKenshiCharacterVest(
       input.getMaterialData().kenshiCharacterVest);
     renderMaterialData.setKenshiVestDiffuseTexture(
@@ -1832,10 +1862,14 @@ namespace dxvk {
     // unconditionally on every opaque material, so it grows no struct.
     const uint32_t kenshiMuscleSteps = uint32_t(std::lround(
       std::clamp(input.getMaterialData().kenshiMuscleBlend, 0.0f, 1.0f) * 63.0f));
+    // The three channels are 0 to 4 each and share the lowest 7 bits; bits 7
+    // and 8 tell which masks of a character have metal in their blue channel.
+    const uint32_t kenshiCharacterMetal = kenshi_weapons::dress(input.getMaterialData(), renderMaterialData);
     const uint16_t kenshiCharacterHairChannels = uint16_t(
-        input.getMaterialData().kenshiCharacterHairColorChannel
-      | (input.getMaterialData().kenshiCharacterHairAlphaChannel << 3u)
-      | (input.getMaterialData().kenshiCharacterBeardAlphaChannel << 6u)
+       (input.getMaterialData().kenshiCharacterHairColorChannel
+      + input.getMaterialData().kenshiCharacterHairAlphaChannel * 5u
+      + input.getMaterialData().kenshiCharacterBeardAlphaChannel * 25u)
+      | (kenshiCharacterMetal << 7u)
       | (input.getMaterialData().kenshiNormalFlipGreen ? (1u << 9u) : 0u)
       | (kenshiMuscleSteps << 10u));
     renderMaterialData.setKenshiCharacterHairChannels(kenshiCharacterHairChannels);
@@ -2886,6 +2920,7 @@ namespace dxvk {
       Vector4 overlayMult;
       float brightnessFix;
       Vector4 textureFade;
+      Vector2 heightWarp; // each biome bends its cliff layer in its own way
     };
 
     std::array<uint32_t, kLayerCount> loggedNormalIndices = {};
@@ -2912,12 +2947,17 @@ namespace dxvk {
       for (uint32_t layer = 0u; layer < kLayerCount; ++layer) {
         *layerScales[layer] = float2 { source.layerScales[layer].x,
                                        source.layerScales[layer].y };
+        // Every layer reports the detail it needs on its own. A layer that is
+        // also some rock's own texture would otherwise be loaded only as
+        // sharply as that rock needs it.
+        const auto& managed = source.layers[layer].getManagedTexture();
+        const uint16_t stamp = managed != nullptr ? managed->m_samplerFeedbackStamp : SAMPLER_FEEDBACK_INVALID;
         uint32_t textureIndex = kSurfaceMaterialInvalidTextureIndex;
-        trackTexture(source.layers[layer], textureIndex, hasTexcoords);
+        trackTexture(source.layers[layer], textureIndex, hasTexcoords, true, stamp);
         textureManager.markTerrainTexture(textureIndex);
-        *layerTextures[layer] = textureIndex;
+        *layerTextures[layer] = (textureIndex & 0xffffu) | uint32_t(stamp) << 16u;
         uint32_t normalIndex = kSurfaceMaterialInvalidTextureIndex;
-        trackTexture(source.normals[layer], normalIndex, hasTexcoords);
+        trackTexture(source.normals[layer], normalIndex, hasTexcoords, true, stamp);
         textureManager.markTerrainTexture(normalIndex);
         normalTextureIndices[layer] = normalIndex;
       }
@@ -2946,9 +2986,10 @@ namespace dxvk {
       std::memcpy(&args.slopeMin.w, &packedNormal23, sizeof(uint32_t));
       std::memcpy(&args.slopeMax.z, &packedNormal45, sizeof(uint32_t));
       args.textureFade = toFloat4(source.textureFade);
-      // The composite reads only .xy of each slope vector, so .zw are spare and carry packed extras.
-      args.slopeBlend.z = materialData.kenshiTerrainHeightWarp.x;
-      args.slopeBlend.w = materialData.kenshiTerrainHeightWarp.y;
+      // The composite reads only .xy of each slope vector, so .zw are spare and
+      // already carry packed extras elsewhere in this record.
+      args.slopeBlend.z = source.heightWarp.x;
+      args.slopeBlend.w = source.heightWarp.y;
       args.set = 1u;
       // A neighbour record must never itself open a selection: zero here is
       // what makes the selector one level deep by construction.
@@ -2966,8 +3007,7 @@ namespace dxvk {
       identity = XXH64(&source.slopeMin, sizeof(Vector4), identity);
       identity = XXH64(&source.slopeMax, sizeof(Vector4), identity);
       identity = XXH64(&source.slopeBlend, sizeof(Vector4), identity);
-      identity = XXH64(
-        &materialData.kenshiTerrainHeightWarp, sizeof(Vector2), identity);
+      identity = XXH64(&source.heightWarp, sizeof(Vector2), identity);
       identity = XXH64(&source.overlayMult, sizeof(Vector4), identity);
       identity = XXH64(&source.brightnessFix, sizeof(float), identity);
       identity = XXH64(&source.textureFade, sizeof(Vector4), identity);
@@ -3048,6 +3088,7 @@ namespace dxvk {
         biomeSet.layerScales.data(),
         biomeSet.slopeMin, biomeSet.slopeMax, biomeSet.slopeBlend,
         biomeSet.overlayMult, biomeSet.brightnessFix, biomeSet.textureFade,
+        biomeSet.heightWarp,
       };
       KenshiTerrainArgs blendArgs = {};
       XXH64_hash_t blendIdentity = 0u;
@@ -3070,6 +3111,7 @@ namespace dxvk {
       materialData.kenshiTerrainSlopeMin, materialData.kenshiTerrainSlopeMax,
       materialData.kenshiTerrainSlopeBlend, materialData.kenshiTerrainOverlayMult,
       materialData.kenshiTerrainBrightnessFix, normalData.textureFade,
+      materialData.kenshiTerrainHeightWarp,
     };
     KenshiTerrainArgs args = {};
     XXH64_hash_t identity = 0u;
@@ -3775,8 +3817,12 @@ namespace dxvk {
     uint32_t kenshiConstructionLogGrid = kSurfaceMaterialInvalidTextureIndex;
 
     XXH64_hash_t preCreationHash = renderMaterialData.getHash();
-    const bool secondaryOpacity = renderMaterialData.getUseSecondaryTextureForOpacity();
-    preCreationHash = XXH64(&secondaryOpacity, sizeof(secondaryOpacity), preCreationHash);
+    // These interpretations live outside the opaque parameter hash. The same
+    // texture slots and scalar can otherwise give a different decoder on reuse.
+    const uint32_t textureFlags = uint32_t(renderMaterialData.getUseSecondaryTextureForOpacity())
+      | (uint32_t(renderMaterialData.getKenshiGlossInAlpha()) << 1)
+      | (renderMaterialData.getKenshiNormalEncoding() << 2);
+    preCreationHash = XXH64(&textureFlags, sizeof(textureFlags), preCreationHash);
     const bool kenshiTerrain = renderMaterialData.getKenshiTerrainBlend();
     preCreationHash = XXH64(&kenshiTerrain, sizeof(kenshiTerrain), preCreationHash);
     const bool kenshiCharacterHead = renderMaterialData.getKenshiCharacterHead();
@@ -3818,6 +3864,11 @@ namespace dxvk {
       const float colorComponents[] = { vestColor.x, vestColor.y, vestColor.z, vestColor.w };
       preCreationHash = XXH64(colorComponents, sizeof(colorComponents), preCreationHash);
     }
+    // The dust colour as well: plants with the same textures grow in regions
+    // with different dust.
+    const Vector4& dustColour = renderMaterialData.getKenshiDustColour();
+    const float dustComponents[] = { dustColour.x, dustColour.y, dustColour.z, dustColour.w };
+    preCreationHash = XXH64(dustComponents, sizeof(dustComponents), preCreationHash);
     const uint16_t kenshiCharacterHairChannels =
       renderMaterialData.getKenshiCharacterHairChannels();
     preCreationHash = XXH64(&kenshiCharacterHairChannels,
@@ -4485,6 +4536,29 @@ namespace dxvk {
       RtxOptions::useAnisotropicFiltering());
   }
 
+  void SceneManager::setKenshiLights(const std::vector<Dx11LightDesc>& lights, bool complete) {
+    m_lightManager.beginKenshiLights(complete);
+    const Vector3 camera = getCamera().getPosition(false);
+    const float reach = KenshiOptions::kenshiLightListDistance();
+    std::vector<std::pair<float, uint32_t>> order; // distance squared, index
+    order.reserve(lights.size());
+    for (uint32_t i = 0; i < lights.size(); ++i) {
+      const Vector3 away = Vector3(lights[i].Position.x, lights[i].Position.y, lights[i].Position.z) - camera;
+      const float distance = dot(away, away);
+      if (reach > 0.0f && distance > reach * reach) continue;
+      order.push_back({ distance, i });
+    }
+    // The nearest ones when there are too many.
+    const size_t most = std::max(KenshiOptions::kenshiLightListMax(), 1u);
+    if (order.size() > most) {
+      std::nth_element(order.begin(), order.begin() + most, order.end());
+      order.resize(most);
+    }
+    for (const auto& [distance, i] : order)
+      addLight(lights[i]);
+    kenshi_light_list::sent.store(uint32_t(order.size()), std::memory_order_relaxed);
+  }
+
   void SceneManager::addLight(const Dx11LightDesc& light) {
     ScopedCpuProfileZone();
     // Attempt to convert the D3D11 light to RT
@@ -4646,6 +4720,7 @@ namespace dxvk {
     // Cache-only releases are staggered away from texture/root marking and the bridge's 60-frame slice
     // pass. No live-instance/geometry GC is deferred.
     if (frame % 30u == 15u) opaque_preparation::collect(this, frame);
+    if (frame % 60u == 45u) m_device->getCommon()->memoryManager().trimEmptyChunks();
     if (frame % 30u != 0u) return;
     const auto protectionStart = std::chrono::steady_clock::now();
     auto& textures = m_device->getCommon()->getTextureManager();
@@ -4717,6 +4792,15 @@ namespace dxvk {
     }
   #endif
 
+    // After this frame's native draws, before GC, descriptor publication and TLAS assembly.
+    const bool directEnabled = kenshi_direct::worker.requested;
+    kenshi_scene::observed = !m_device->getCommon()->capturer()->isIdle()
+      || m_device->getCommon()->getResources().getRaytracingOutput().m_primaryObjectPicking.isValid()
+      || kenshi_material_probe::active(m_device->getCurrentFrameId()) || terrain_audit::active(m_device->getCurrentFrameId())
+      || (kenshi_telemetry::enabled() && s_drawTraceFramesRemaining.load(std::memory_order_relaxed) > 0u);
+    submitKenshiDirectScene(ctx);
+    kenshi_weapons::frame(*ctx, *m_device);
+
     terrain_profile::Scope sceneCpuMaintenance(terrain_profile::Stage::SceneMaintenance);
     // Needs to happen before garbageCollection to avoid destroying dynamic lights
     m_lightManager.dynamicLightMatching();
@@ -4753,6 +4837,7 @@ namespace dxvk {
 
     // If there are no instances, we should do nothing!
     if (m_instanceManager.getActiveCount() == 0) {
+      if (directEnabled) kenshi_scene::published.store(kenshi_scene::working);
       m_accelManager.logMemoryOwnership(m_drawCallCache, "sample");
       // Clear the ray portal data before the next frame
       m_rayPortalManager.clear();
@@ -4777,7 +4862,14 @@ namespace dxvk {
       if (!didTeleport) {
         Logger::info(str::format("Camera cut detected on frame ", m_device->getCurrentFrameId()));
         kenshi_fault::add(kenshi_fault::CameraCut,m_device->getCurrentFrameId(),didTeleport);
-        m_enqueueDelayedClear = true;
+        // A jump inside the running world keeps the scene. Objects the game no
+        // longer draws still leave it, see DrawCallTracker and LightManager.
+        // Emptying it would stall the GPU and rebuild everything, even for
+        // centring on a character.
+        const auto& cut = kenshi_camera_audit::cutState;
+        using Reason = kenshi_camera_audit::CutReason;
+        const bool sameWorld = cut.cut && (cut.reason == Reason::Follow || cut.reason == Reason::Teleport || cut.reason == Reason::Reset);
+        if (!sameWorld) m_enqueueDelayedClear = true;
       }
     }
 
@@ -4815,6 +4907,7 @@ namespace dxvk {
     const auto retainedOriginMoved = repairRetainedNativeOrigin(m_device->getCurrentFrameId(),
       m_instanceManager.getInstanceTable(), m_drawCallTracker.getReplacementInstances());
     if (retainedOriginMoved) m_instanceManager.notifySceneChanged();
+    ctx->stampScene(RtxContext::SceneStamp::BeforeAccel);
     m_accelManager.mergeInstancesIntoBlas(ctx, execBarriers, textureManager.getTextureTable(), m_cameraManager, m_instanceManager, m_opacityMicromapManager.get());
 
     // Call on the other managers to prepare their GPU data for the current scene
@@ -4890,21 +4983,23 @@ namespace dxvk {
 
         std::size_t dataOffset = 0;
         uint32_t surfaceIndex = 0;
-        std::vector<unsigned char> surfaceMaterialsGPUData(surfaceMaterialsGPUSize);
-        for (auto&& pInstance : m_accelManager.getOrderedInstances()) {
+        // Kept between frames, so instance copies cost no clearing.
+        static thread_local std::vector<unsigned char> surfaceMaterialsGPUData;
+        surfaceMaterialsGPUData.resize(surfaceMaterialsGPUSize);
+        const auto& orderedInstances = m_accelManager.getOrderedInstances();
+        while (surfaceIndex < orderedInstances.size()) {
           // For PointInstancer duplicates (entries beyond the template), skip
           // writeGPUData — the GPU culling shader copies the template material.
-          const auto& surf = pInstance->surface;
-          if (surf.instancesToObject != nullptr &&
-              surf.surfaceIndexOfFirstInstance != SIZE_MAX &&
-              surfaceIndex > surf.surfaceIndexOfFirstInstance) {
-            dataOffset += kSurfaceMaterialGPUSize;
-          } else {
-            auto&& surfaceMaterial = m_surfaceMaterialCache.getObjectTable()[surf.surfaceMaterialIndex];
-            surfaceMaterial.writeGPUData(surfaceMaterialsGPUData.data(), dataOffset, surfaceIndex);
+          if (const uint32_t copies = m_accelManager.pointInstancerCopies(surfaceIndex)) {
+            dataOffset += size_t(copies) * kSurfaceMaterialGPUSize;
+            surfaceIndex += copies;
+            continue;
           }
+          auto&& surfaceMaterial = m_surfaceMaterialCache.getObjectTable()[orderedInstances[surfaceIndex]->surface.surfaceMaterialIndex];
+            surfaceMaterial.writeGPUData(surfaceMaterialsGPUData.data(), dataOffset, surfaceIndex);
           surfaceIndex++;
         }
+        const size_t instanceMaterialsSize = dataOffset;
 
         if (m_startInMediumMaterialIndex_inCache != kInvalidMaterialCacheIndex) {
           auto&& surfaceMaterial = m_surfaceMaterialCache.getObjectTable()[m_startInMediumMaterialIndex_inCache];
@@ -4916,7 +5011,10 @@ namespace dxvk {
         assert(dataOffset == surfaceMaterialsGPUSize);
         assert(surfaceMaterialsGPUData.size() == surfaceMaterialsGPUSize);
 
-        ctx->writeToBuffer(m_surfaceMaterialBuffer, 0, surfaceMaterialsGPUData.size(), surfaceMaterialsGPUData.data());
+        m_accelManager.writeSurfaceSlots(ctx, m_surfaceMaterialBuffer, surfaceMaterialsGPUData.data(), kSurfaceMaterialGPUSize);
+        if (surfaceMaterialsGPUSize > instanceMaterialsSize)
+          ctx->writeToBuffer(m_surfaceMaterialBuffer, instanceMaterialsSize, surfaceMaterialsGPUSize - instanceMaterialsSize,
+                             surfaceMaterialsGPUData.data() + instanceMaterialsSize);
       }
     }
 
@@ -4924,10 +5022,29 @@ namespace dxvk {
     // in m_vkInstanceBuffer with proper transforms and masks, copies per-instance
     // surface and material data from templates. Must run after prepareSceneData
     // (which uploads placeholders) and before buildTlas.
+    ctx->stampScene(RtxContext::SceneStamp::BeforePoints);
+    {
+      terrain_profile::Scope points(terrain_profile::Stage::PointDispatch);
     m_accelManager.dispatchPointInstancerCulling(ctx, m_cameraManager, m_surfaceMaterialBuffer);
+    }
+    // Count actual BLAS bindings, not requests waiting on texture residency or baking.
+    if (directEnabled && kenshi_scene::working.sent) {
+      for (const auto* inst : m_instanceManager.getInstanceTable()) {
+        if (!inst || !inst->surface.instancesToObject || inst->isHidden() ||
+            !inst->usesSecondaryCutoutOpacity() ||
+            !kenshi_scene::ownsTransforms(inst->surface.instancesToObject.get())) continue;
+        ++kenshi_scene::working.cutouts;
+        const auto* blas=inst->getBlas();
+        if (blas && blas->dynamicBlas.ptr() && !blas->dynamicBlas->opacityMicromaps.empty())
+          ++kenshi_scene::working.bound;
+      }
+    }
+    if (directEnabled) kenshi_scene::published.store(kenshi_scene::working);
 
     // Build the TLAS
+    ctx->stampScene(RtxContext::SceneStamp::BeforeTlas);
     m_accelManager.buildTlas(ctx);
+    ctx->stampScene(RtxContext::SceneStamp::AfterTlas);
 
     // Todo: These updates require a lot of temporary buffer allocations and memcopies, ideally we should memcpy directly into a mapped pointer provided by Vulkan,
     // but we have to create a buffer to pass to DXVK's updateBuffer for now.

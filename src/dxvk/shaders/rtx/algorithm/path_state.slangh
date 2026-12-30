@@ -20,11 +20,23 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #pragma once
+#ifndef ENABLE_SHARC
+#define ENABLE_SHARC 0
+#endif
+#ifndef SHARC_UPDATE
+#define SHARC_UPDATE 0
+#endif
+#ifndef SHARC_QUERY
+#define SHARC_QUERY 0
+#endif
 
 #include "rtx/concept/ray_portal/ray_portal.slangh"
 #include "rtx/utility/packing.slangh"
 #include "rtx/algorithm/resolve_expanded.slangh"
 #include "rtx/external/NRC.slangh"
+#if SHARC_UPDATE
+#include "rtx/pass/sharc/sharc_update.slangh"
+#endif
 
 // RNG state is not carried via PathState from RayGen to Hit shader, 
 // but instead it is reconstructed using following explicit constants.
@@ -57,6 +69,12 @@ struct PathState : IBasePayloadState
 
   // Note: Radiance, throughput and hit distances are passed in and then written back out
   // so they can be accumulated into in the path tracing loop.
+#if SHARC_UPDATE
+  // The open cached vertex of this update path.
+  SharcUpdateState sharcState;
+  // Update threads are per tile, so the thread index is not the pixel.
+  u16vec2 _sharcPixelCoordinate;
+#endif
   vec3 radiance;
   float _segmentHitDistance;
 
@@ -82,6 +100,18 @@ struct PathState : IBasePayloadState
                  // indirectLightPortalID(uint:2b), 
                  // bounceIteration(uint:4b)
   uint8_t _roughness;
+#if ENABLE_SHARC
+  // 1 when the segment in flight was launched by a diffuse lobe. Declared only for SHaRC
+  // stages, so every other variant keeps its payload layout.
+  uint8_t _sharcDiffuseArrival;
+#endif
+#if SHARC_QUERY
+  // Length of the segment in flight, summed over every resolve leg. Cutouts and clipped geometry
+  // re-trace from the interaction and restart _segmentHitDistance.
+  float16_t _sharcSegmentDistance;
+  // Perceptual roughness summed over the path so far, for the query footprint gate.
+  float16_t _sharcLaunchPerceptualRoughness;
+#endif
     
 #if ENABLE_NRC
 
@@ -262,7 +292,11 @@ struct PathState : IBasePayloadState
   {
     get 
     {
+#if SHARC_UPDATE
+      return _sharcPixelCoordinate;
+#else
       return getDispatchRaysIndex().xy;
+#endif
     }
   }
 
@@ -270,7 +304,12 @@ struct PathState : IBasePayloadState
   {
     get
     {
+#if SHARC_UPDATE
+      // An update path can deposit no more vertices than the compiled propagation depth.
+      return uint8_t(min(sharcArgs.updateBounces, uint(SHARC_PROPAGATION_DEPTH)));
+#else
       return cb.pathMaxBounces;
+#endif
     }
   }
 
@@ -294,6 +333,11 @@ struct PathState : IBasePayloadState
   {
     get { return _coneRadius; }
     set { _coneRadius = float16_t(newValue); }
+  }
+
+  property float cutoutSpreadAngle
+  {
+    get { return coneSpreadAngle; }
   }
 
   property float segmentHitDistance 
@@ -369,6 +413,28 @@ struct PathState : IBasePayloadState
       get { return false; }
       set { }
   }
+
+#if ENABLE_SHARC
+  property bool sharcDiffuseArrival
+  {
+      get { return _sharcDiffuseArrival != uint8_t(0u); }
+      set { _sharcDiffuseArrival = newValue ? uint8_t(1u) : uint8_t(0u); }
+  }
+#endif
+
+#if SHARC_QUERY
+  property float sharcSegmentDistance
+  {
+      get { return float(_sharcSegmentDistance); }
+      set { _sharcSegmentDistance = float16_t(clamp(newValue, 0.0f, 65504.0f)); }
+  }
+
+  property float sharcLaunchPerceptualRoughness
+  {
+      get { return float(_sharcLaunchPerceptualRoughness); }
+      set { _sharcLaunchPerceptualRoughness = float16_t(newValue); }
+  }
+#endif
 
   // Packed members
 
@@ -454,7 +520,11 @@ struct PathState : IBasePayloadState
     }
 #endif    
 
+#if SHARC_UPDATE
+    return false;
+#else
     return useRussianRoulette;
+#endif
   }
 
   // Note: Using separate accumulation for particles and whatever else as while they should be visible in reflections

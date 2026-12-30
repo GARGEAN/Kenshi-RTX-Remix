@@ -269,6 +269,7 @@ namespace dxvk {
       const Rc<DxvkContext>& ctx,
       const int subItemWidth,
       const int subItemIndent);
+    void showUserKenshiSettings();
 
     void showHudMessages(const Rc<DxvkContext>& ctx);
 

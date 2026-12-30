@@ -69,7 +69,7 @@ namespace dxvk {
     slice.handle = m_buffer.buffer; 
     slice.offset = 0;
     slice.length = m_physSliceLength;
-    slice.mapPtr = m_buffer.memory.mapPtr(0);
+    slice.mapPtr = m_info.inSystemMemory ? nullptr : m_buffer.memory.mapPtr(0);
 
     m_physSlice = slice;
     m_lazyAlloc = m_physSliceCount > 1;
@@ -366,7 +366,11 @@ namespace dxvk {
 
     // Ask driver whether we should be using a dedicated allocation
     handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements,
-      dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, hints, category);
+      dedicatedRequirements, dedMemoryAllocInfo, m_info.inSystemMemory
+        // The bridge also reads the game's meshes, see D3D11Buffer::WriteInPlace.
+        ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+          | (m_info.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0)
+        : m_memFlags, hints, category);
     
     if (vkd->vkBindBufferMemory(vkd->device(), handle.buffer,
         handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS)

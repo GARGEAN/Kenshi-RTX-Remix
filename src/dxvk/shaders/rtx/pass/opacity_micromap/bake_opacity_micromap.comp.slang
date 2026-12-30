@@ -177,8 +177,11 @@ void sampleOpacityConservative(Surface surface,
                               float2 vertexTexcoords[3], 
                               float16_t vertexOpacities[3],
                               out float16_t minOpacity, 
-                              out float16_t maxOpacity) 
+                              out float16_t maxOpacity,
+                              out float coverage) 
 {
+  coverage = 1.0f;
+
   // Find texcoord bbox for the utriangle
   float2 texcoordsMin = calculateTriangleTexcoordBBoxMin(microTriangleVertexTexcoords);
   float2 texcoordsMax = calculateTriangleTexcoordBBoxMax(microTriangleVertexTexcoords);
@@ -212,12 +215,24 @@ void sampleOpacityConservative(Surface surface,
     // Sampling budget overflowed, mark the microtriangle state as unknown/anyHit
     minOpacity = 0;
     maxOpacity = 1;
+
+    // How much of it is solid, from 8x8 places.
+    float solid = 0.0f;
+    for (uint i = 0; i < 64; i++)
+    {
+      const float2 texcoords = lerp(texcoordsMin, texcoordsMax, (float2(i & 7, i >> 3) + 0.5f) / 8.0f);
+      float3 bary;
+      texcoordToBary(texcoords, vertexTexcoords, bary);
+      solid += sampleOpacity(texcoords, surface, bary, vertexOpacities) > cb.resolveTransparencyThreshold ? 1.0f : 0.0f;
+    }
+    coverage = solid / 64.0f;
     return;
   }
 
   // Go through all texels within the texcoord bbox, sampling at their centers and calculating the min max opacity
   minOpacity = 1;
   maxOpacity = 0;
+  uint solidTexels = 0;
   for (uint v = 0; v < texelSampleDims.y; v++)
   {
     for (uint u = 0; u < texelSampleDims.x; u++)
@@ -233,8 +248,10 @@ void sampleOpacityConservative(Surface surface,
       const float16_t opacity = sampleOpacity(texcoords, surface, bary, vertexOpacities);  
       minOpacity = min(opacity, minOpacity);
       maxOpacity = max(opacity, maxOpacity);
+      solidTexels += opacity > cb.resolveTransparencyThreshold ? 1 : 0;
     }
   }
+  coverage = float(solidTexels) / float(max(texelSampleDims.x * texelSampleDims.y, 1u));
 }
 
 enum OpacityState 
@@ -292,13 +309,14 @@ OpacityState calculateOpacityMicromapValue(uint uIdx, float rcpNumSubdivisions, 
                           
   float16_t maxOpacity;
   float16_t minOpacity;
+  float coverage = 1.0f;
 
   if (cb.useConservativeEstimation)
   {
     sampleOpacityConservative(surface, 
                               microTriangleVertexTexcoords, microTriangleVertexBarys,
                               vertexTexcoords, vertexOpacities,
-                              minOpacity, maxOpacity); 
+                              minOpacity, maxOpacity, coverage); 
   }
   else 
   {
@@ -318,7 +336,20 @@ OpacityState calculateOpacityMicromapValue(uint uIdx, float rcpNumSubdivisions, 
     }
   }
 
-  return calculateOpacityMicromapValue(minOpacity, maxOpacity);
+  const OpacityState state = calculateOpacityMicromapValue(minOpacity, maxOpacity);
+
+  // What an undecided piece counts as for light that does not look closer, see
+  // coarseCutoutRayFlags. As many of them are solid as the texture is on average,
+  // spread evenly along the curve the pieces are numbered by, so a thin wire lets
+  // the right amount of light through instead of vanishing. Blended surfaces are
+  // always looked at (VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR), so theirs
+  // must not count as empty.
+  if (!cb.is2StateOMMFormat && state == OMM_4_STATE_UNKNOWN_STATE
+   && (!surface.isBlendingDisabled || !cb.isOpaqueMaterial || coverage > frac(float(uIdx) * 0.61803399f + 0.5f)))
+  {
+    return OpacityState::UnknownOpaque;
+  }
+  return state;
 }
 
 [shader("compute")]

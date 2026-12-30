@@ -26,6 +26,8 @@
 #include "rtx_kenshi_options.h"
 #include "rtx_kenshi_terrain_options.h"
 #include "rtx_kenshi_retention.h"
+#include "rtx_kenshi_direct.h"
+#include "rtx_kenshi_cpu.h"
 #include "../../util/util_kenshi_terrain_audit.h"
 #include "rtx_instance_manager.h"
 
@@ -159,6 +161,27 @@ namespace dxvk {
       return;
     m_skinnedTrackingClaims[instance->spatialMapHash].push_back({
       instance->vertexPositionHash, instance->materialHash, instance->centroid });
+  }
+
+  // A part drawn twice with different materials is two objects. These never change for a skinned object.
+  static uint64_t kenshiPartKey(uint64_t part, XXH64_hash_t material, XXH64_hash_t vertices) {
+    const uint64_t all[] = { part, material, vertices };
+    return XXH3_64bits(all, sizeof(all));
+  }
+
+  void DrawCallTracker::forgetKenshiPart(const ReplacementInstance* instance) {
+    if (instance->kenshiPart == 0u) return;
+    const auto at = m_kenshiParts.find(kenshiPartKey(instance->kenshiPart, instance->materialHash, instance->vertexPositionHash));
+    if (at != m_kenshiParts.end() && at->second == instance) m_kenshiParts.erase(at);
+  }
+
+  void DrawCallTracker::ownKenshiPart(ReplacementInstance* instance, uint64_t part) {
+    if (part == 0u) return;
+    if (instance->kenshiPart != part) {
+      forgetKenshiPart(instance);
+      instance->kenshiPart = part;
+    }
+    m_kenshiParts[kenshiPartKey(part, instance->materialHash, instance->vertexPositionHash)] = instance;
   }
 
   XXH64_hash_t DrawCallTracker::computeIdentityHash(const DrawCallState& drawCallState) {
@@ -352,7 +375,9 @@ namespace dxvk {
       recordSkinnedTrackingClaim(match);
       if (match->frameLastSeen != currentFrameId) {
         match->dirtyFlags = ReplacementInstance::DirtyFlags();
+        if (key.kenshiPart) kenshi_cpu::count(kenshi_cpu::Still);
       }
+      ownKenshiPart(match, key.kenshiPart);
       noteIdentityMatch(IdentityLevel::L1, currentFrameId, 0.0f, "L1identity");
       return match;
     }
@@ -363,8 +388,46 @@ namespace dxvk {
 
     auto l2Filter = [&](const ReplacementInstance* candidate) {
       return candidate->frameLastSeen != currentFrameId &&
-             candidate->materialHash == key.materialHash;
+             candidate->materialHash == key.materialHash &&
+             (key.kenshiPart == 0u || candidate->kenshiPart == 0u || candidate->kenshiPart == key.kenshiPart
+              || lengthSqr(candidate->centroid - key.worldPos) < 9.f);
     };
+
+    // A character part the game drew before is the same part again, wherever it and others like it went.
+    // The same mesh and material are still required, as for any other match below.
+    if (key.kenshiPart != 0u) {
+      const auto known = m_kenshiParts.find(kenshiPartKey(key.kenshiPart, key.materialHash, key.vertexPositionHash));
+      ReplacementInstance* match = known != m_kenshiParts.end() ? known->second : nullptr;
+      if (match != nullptr && match->isSkinned && match->frameLastSeen != currentFrameId
+       && match->spatialMapHash == key.spatialMapHash && match->materialHash == key.materialHash
+       && key.vertexPositionHash != kEmptyHash && match->vertexPositionHash == key.vertexPositionHash
+       && lengthSqr(match->centroid - key.worldPos) <= uniqueObjectDistanceSqr) {
+        const auto bucket = m_assetSpatialMaps.find(key.spatialMapHash);
+        if (bucket != m_assetSpatialMaps.end()) {
+          kenshi_cpu::count(kenshi_cpu::Followed);
+          if (kenshi_cpu::parts.load(std::memory_order_relaxed) == kenshi_cpu::Parts::Compare) {
+            // What the search would have taken: the closest one, or none if a part already matched was as close.
+            float distanceSqr = FLT_MAX;
+            const auto* closest = bucket->second.getNearestData(key.worldPos, uniqueObjectDistanceSqr, distanceSqr,
+              [&](const ReplacementInstance* candidate) {
+                return candidate->frameLastSeen != currentFrameId && candidate->materialHash == key.materialHash
+                  && sameSkinnedSourceVertices(candidate, key);
+              });
+            const auto claims = m_skinnedTrackingClaims.find(key.spatialMapHash);
+            if (claims != m_skinnedTrackingClaims.end())
+              for (const auto& claim : claims->second)
+                if (claim.vertexPositionHash == key.vertexPositionHash && claim.materialHash == key.materialHash
+                 && lengthSqr(claim.previousPosition - key.worldPos) <= distanceSqr) closest = nullptr;
+            if (closest != match) kenshi_cpu::count(kenshi_cpu::Otherwise);
+          }
+          recordSkinnedTrackingClaim(match);
+          match->dirtyFlags = computeDirtyFlags(match, key);
+          noteIdentityMatch(IdentityLevel::L2Exact, currentFrameId, 0.0f, "gameReference");
+          return reassociateMatch(match, key, &bucket->second);
+        }
+      }
+      kenshi_cpu::count(kenshi_cpu::Fresh);
+    }
 
     auto spatialMapIter = m_assetSpatialMaps.find(key.spatialMapHash);
     if (spatialMapIter != m_assetSpatialMaps.end()) {
@@ -387,6 +450,7 @@ namespace dxvk {
         m_identityHashMap.erase(exactTransformMatch->identityHash);
         exactTransformMatch->identityHash = key.identityHash;
         m_identityHashMap[key.identityHash] = exactTransformMatch;
+        ownKenshiPart(exactTransformMatch, key.kenshiPart);
         noteIdentityMatch(IdentityLevel::L2Exact, currentFrameId, 0.0f, "L2exactTransform");
         return exactTransformMatch;
       }
@@ -427,6 +491,7 @@ namespace dxvk {
         ReplacementInstance* match = const_cast<ReplacementInstance*>(nearestMatch);
         recordSkinnedTrackingClaim(match);
         match->dirtyFlags = computeDirtyFlags(match, key);
+        ownKenshiPart(match, key.kenshiPart);
         noteIdentityMatch(IdentityLevel::L2Spatial, currentFrameId,
                           std::sqrt(nearestDistSqr), "L2spatial");
         return reassociateMatch(match, key, &spatialMapIter->second);
@@ -484,6 +549,7 @@ namespace dxvk {
     ReplacementInstance* replacementInstance = newReplacementInstance.get();
 
     m_identityHashMap[key.identityHash] = replacementInstance;
+    ownKenshiPart(replacementInstance, key.kenshiPart);
 
     auto [mapIter, inserted] = m_assetSpatialMaps.try_emplace(key.spatialMapHash, spatialMapCellSize);
     replacementInstance->spatialCacheTransformHash =
@@ -524,7 +590,8 @@ namespace dxvk {
       materialData.getHash(),
       hashes[HashComponents::VertexPosition],
       trackingPosition,
-      objectToWorld
+      objectToWorld,
+      skin.numBones > 0u ? drawCallState.kenshiPart : 0u
     };
 
     // A material bucket is not a character-part identity: several parts share the same material and bone
@@ -633,6 +700,7 @@ namespace dxvk {
     }
 
     m_identityHashMap.erase(replacementInstance->identityHash);
+    forgetKenshiPart(replacementInstance);
 
     eraseFromSpatialMap(m_assetSpatialMaps, replacementInstance->spatialMapHash,
         replacementInstance->spatialCacheTransformHash, replacementInstance);
@@ -720,6 +788,35 @@ namespace dxvk {
         absentSeconds = retention.absences[replacementInstance].observe(replacementInstance->frameLastSeen, now);
       } else {
         retention.absences.erase(replacementInstance);
+      }
+
+      // Remove stale captures, including off-screen anti-culled copies, on takeover.
+      if (kenshi_direct::worker.supply && hasMeshes && !hasLights
+          && replacementInstance->frameLastSeen < currentFrame) {
+        bool retire=false;
+        for (const auto& prim:replacementInstance->prims) {
+          const auto* inst=prim.getInstance();
+          const auto* blas=inst ? inst->getBlas() : nullptr;
+          if (!blas) continue;
+          if ((kenshi_direct::worker.supply->coverage && blas->input.kenshiDirectFamily) || (kenshi_direct::worker.supply->grass
+              && blas->input.programmableVertexShaderBytecodeHash == kenshi_direct::grassVertex)
+              || (kenshi_direct::worker.supply->ground && kenshi_direct::groundVertex(blas->input.programmableVertexShaderBytecodeHash))) { retire=true; break; }
+          const auto* roots=kenshi_direct::worker.structures();
+          // The vertices were compared when the game drew it.
+          if (roots && !blas->input.kenshiOtherMesh && origin.snapshotFrame==currentFrame &&
+              roots->find(blas->input.programmableVertexShaderBytecodeHash,
+                blas->input.getGeometryData().indexCount, replacementInstance->objectToWorld, origin.snapshot.origin, {}) >= 0) {
+            retire=true;
+            break;
+          }
+        }
+        if (retire) {
+          retention.absences.erase(replacementInstance);
+          destroyReplacementInstance(replacementInstance);
+          std::swap(m_replacementInstances[i], m_replacementInstances.back());
+          m_replacementInstances.pop_back();
+          continue;
+        }
       }
 
       if (replacementInstance->frameLastSeen + numFramesToKeepObjects <= currentFrame) {
@@ -871,6 +968,7 @@ namespace dxvk {
     if (terrain_profile::enabled())
       for (const auto& instance : m_replacementInstances) terrain_profile::forgetOwner(instance.get());
     m_identityHashMap.clear();
+    m_kenshiParts.clear();
     m_assetSpatialMaps.clear();
     m_materialSpatialMaps.clear();
     m_replacementInstances.clear();

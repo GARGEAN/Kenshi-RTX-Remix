@@ -100,6 +100,11 @@ private:
 
   std::unordered_map<XXH64_hash_t, ReplacementInstance*> m_identityHashMap;
 
+  // Character parts by the game's own reference.
+  std::unordered_map<uint64_t, ReplacementInstance*> m_kenshiParts;
+  void ownKenshiPart(ReplacementInstance* instance, uint64_t part);
+  void forgetKenshiPart(const ReplacementInstance* instance);
+
   using ReplacementSpatialMap = SpatialMap<ReplacementInstance>;
   std::unordered_map<XXH64_hash_t, ReplacementSpatialMap> m_assetSpatialMaps;
 

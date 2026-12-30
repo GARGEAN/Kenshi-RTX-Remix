@@ -782,25 +782,9 @@ namespace dxvk {
   // so that it can be further used to request a texture load from a disk.
   struct FeedbackAccum {
     uint32_t  frame;          // Frame when 'mipcount' member was changed.
-    float     avgMipcount;    // A running average of all seen mipcount-s.
-                              // Used as a smooth fallback, when there's VRAM budget pressure.
+    uint8_t   recent;         // the max mipcount seen since 'frame'. What remains of 'mipcount' when there's VRAM budget pressure.
     uint8_t   mipcount;       // The max mipcount seen across frames.
   };
-
-  namespace {
-    float calcResolutionAndHistoryWeightForTexture(const FeedbackAccum& x, const uint32_t& curframe) {
-      uint32_t framediff = (curframe >= x.frame) ? curframe - x.frame : 0;
-      float fr_weight = 1.F / (1.F + framediff);
-
-      // need relative mip count? divide by asset_mipcount?
-      float mip_weight = float(std::min(x.mipcount, MAX_MIPS)) / float(MAX_MIPS);
-
-      assert(fr_weight >= 0 && fr_weight <= 1);
-      assert(mip_weight >= 0 && mip_weight <= 1);
-
-      return (2.0f * mip_weight) + (1.0f * fr_weight);
-    }
-  } // unnamed namespace
 
 
   constexpr VkDeviceSize MiBPerGiB = 1024;
@@ -819,6 +803,7 @@ namespace dxvk {
     m_sf.m_noisyMipcount = new uint8_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
     m_sf.m_accumulatedMipcount = new FeedbackAccum[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
     m_sf.m_cachedAssetMipcount = new uint8_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
+    m_sf.m_cachedAssetMipBias = new uint8_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]{ /* zero-init */ };
     m_sf.m_cachedGpubuf = new uint32_t[SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT]; // NO zero-init
 
     static_assert(SAMPLER_FEEDBACK_INVALID == UINT16_MAX, "must be 0xFF for memset");
@@ -840,6 +825,7 @@ namespace dxvk {
 
     delete m_sf.m_cachedGpubuf;
     delete m_sf.m_cachedAssetMipcount;
+    delete[] m_sf.m_cachedAssetMipBias;
     delete m_sf.m_accumulatedMipcount;
     delete m_sf.m_noisyMipcount;
     delete m_sf.m_related;
@@ -928,10 +914,17 @@ namespace dxvk {
 
     // Track this texture to make a linear table for this frame
     textureIndexOut = m_textureCache.track(inputTexture);
+    useTexture(textureIndexOut, associatedFeedbackStamp, async);
+  }
 
-    const Rc<ManagedTexture>& tex = m_textureCache.at(textureIndexOut).getManagedTexture();
+  void RtxTextureManager::useTexture(uint32_t textureIndex, uint16_t associatedFeedbackStamp, bool async) {
+    if (textureIndex >= m_textureCache.getTotalCount()) return;
+    const TextureRef& texture = m_textureCache.at(textureIndex);
+    if (!texture.isValid()) return;
+
+    const Rc<ManagedTexture>& tex = texture.getManagedTexture();
     if (tex == nullptr) {
-      m_gameTextureRetention.touch(textureIndexOut, inputTexture.getUniqueKey(), m_device->getCurrentFrameId());
+      m_gameTextureRetention.touch(textureIndex, texture.getUniqueKey(), m_device->getCurrentFrameId());
       return;
     }
 
@@ -953,6 +946,7 @@ namespace dxvk {
     if (!streamableWithVariableMips) {
       // If mip-specific streaming is NOT possible, then the 'm_frameLastUsed' heuristic is used,
       // i.e. if N frames has passed for a texture that was not used in a scene, then remove it from VRAM.
+      tex->m_frameLastUsedWithoutFeedback = curframe;
       return;
     }
     tex->m_frameLastUsedForSamplerFeedback = curframe;
@@ -1297,7 +1291,13 @@ namespace dxvk {
           const Rc<ManagedTexture>& tex = m_idToTexture[stamp];
           assert(stamp == tex->m_samplerFeedbackStamp);
           if (tex.ptr()) {
-            m_cachedAssetMipcount[stamp] = uint8_t(std::min(tex->m_assetData->info().mipLevels, uint32_t(MAX_MIPS)));
+            const auto& info = tex->m_assetData->info();
+            m_cachedAssetMipcount[stamp] = uint8_t(std::min(info.mipLevels, uint32_t(MAX_MIPS)));
+            // The shader reports levels of a 4096 texture. Taken as they
+            // are, a 1024 texture would always load two levels too few.
+            uint32_t side = std::max(info.extent.width, info.extent.height), bias = 0;
+            while (bias < 12 && side < 4096 && side > 0) { side *= 2; ++bias; }
+            m_cachedAssetMipBias[stamp] = uint8_t(bias);
           }
         }
       }
@@ -1313,7 +1313,8 @@ namespace dxvk {
       {
         const uint32_t assetMipCount = m_cachedAssetMipcount[stamp];
 
-        const uint32_t mipAccessed = std::min(m_cachedGpubuf[stamp], assetMipCount);
+        const uint32_t reported = m_cachedGpubuf[stamp], bias = m_cachedAssetMipBias[stamp];
+        const uint32_t mipAccessed = std::min(reported > bias ? reported - bias : 0u, assetMipCount);
         newMipCount = uint8_t(assetMipCount - mipAccessed);
       }
       m_noisyMipcount[stamp] = std::max(m_noisyMipcount[stamp], newMipCount);
@@ -1344,7 +1345,7 @@ namespace dxvk {
     return textureCount;
   }
 
-#define FRAMES_TO_DETAIN 60
+#define FRAMES_TO_DETAIN 300
 
   void SamplerFeedback::accumulateMipCounts(uint32_t len, uint32_t curframe, bool canReset) {
     for (uint32_t stamp = 0; stamp < len; stamp++) {
@@ -1356,16 +1357,18 @@ namespace dxvk {
         if (new_mipcount >= accum.mipcount) {
           accum.frame = curframe;
           accum.mipcount = new_mipcount;
+          accum.recent = 0;
         }
       }
 
-      accum.avgMipcount = (float(new_mipcount) + accum.avgMipcount) * 0.5f;
+      accum.recent = std::max(accum.recent, new_mipcount);
 
       if (canReset) {
         assert(curframe >= accum.frame);
         if (curframe - accum.frame > FRAMES_TO_DETAIN) {
           accum.frame = curframe;
-          accum.mipcount = (uint8_t)std::clamp(accum.avgMipcount, 0.f, float(MAX_MIPS));
+          accum.mipcount = std::min(accum.recent, MAX_MIPS);
+          accum.recent = 0;
         }
       }
     }
@@ -1391,7 +1394,9 @@ namespace dxvk {
       for (const auto& tex : m_sf.m_idToTexture) {
         assert(tex != nullptr);
         if (tex != nullptr && tex->m_canDemote) {
-          if ((tex->m_frameLastUsedForSamplerFeedback != UINT32_MAX) && (curframe - tex->m_frameLastUsedForSamplerFeedback < 2)) {
+          // One user that cannot report its detail is enough to need all of it.
+          const bool blind = tex->m_frameLastUsedWithoutFeedback != UINT32_MAX && curframe - tex->m_frameLastUsedWithoutFeedback < 2;
+          if (!blind && (tex->m_frameLastUsedForSamplerFeedback != UINT32_MAX) && (curframe - tex->m_frameLastUsedForSamplerFeedback < 2)) {
             assert(tex->m_samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID);
             prioritylist.push_back(tex.ptr());
           } else {
@@ -1417,45 +1422,43 @@ namespace dxvk {
     // For sampler-feedback textures, make a list, so that the low priority textures are at the end.
     // If full list doesn't fit into the budget, demote the low priority ones.
     {
-      auto l_sort = [curframe, this](const ManagedTexture* a, const ManagedTexture* b) {
-        assert(a && b);
-        float weightA = calcResolutionAndHistoryWeightForTexture(m_sf.m_accumulatedMipcount[a->m_samplerFeedbackStamp], curframe);
-        float weightB = calcResolutionAndHistoryWeightForTexture(m_sf.m_accumulatedMipcount[b->m_samplerFeedbackStamp], curframe);
-
-        if (std::abs(weightA - weightB) < 0.00001f) {
-          return (a->m_samplerFeedbackStamp < b->m_samplerFeedbackStamp); // stable fallback, if too similar
-        }
-        return weightA > weightB;
-      };
-      std::sort(prioritylist.begin(), prioritylist.end(), l_sort);
-    }
-    {
       const size_t budgetBytes = calcTextureMemoryBudgetBytes(m_device);
-      size_t       usedBytes   = 0;
-      for (ManagedTexture* tex : prioritylist) {
+      auto mipsAt = [&](const ManagedTexture* tex, uint32_t halvings, uint32_t& allmipcount) {
         assert(tex && tex->m_canDemote && tex->m_samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID);
+        const auto& info = tex->m_assetData->info();
         // for low memory GPUs we should do our best to not blow through all memory, lower the highest quality mip level
         // need to account for textures that dont have more than 1 mip level here too.
-        const uint32_t allmipcount = tex->m_assetData->info().mipLevels - ((RtxOptions::lowMemoryGpu() && tex->m_assetData->info().mipLevels > 0) ? 1u : 0u);
-
-        uint32_t mipc = m_sf.m_accumulatedMipcount[tex->m_samplerFeedbackStamp].mipcount;
-        mipc = std::min(mipc, allmipcount);
-
-        // TODO: potential bottleneck
-        size_t byteSize = calcSizeForAsset(*tex->m_assetData, allmipcount - mipc, allmipcount);
-
-        if (usedBytes + byteSize <= budgetBytes) {
-          usedBytes += byteSize;
-          tex->requestMips(mipc);
-        } else {
-          // doesn't fit => demote
-          tex->requestMips(0);
+        allmipcount = info.mipLevels - ((RtxOptions::lowMemoryGpu() && info.mipLevels > 0) ? 1u : 0u);
+        uint32_t tooLarge = 0;
+        while (halvings && (std::max(info.extent.width, info.extent.height) >> tooLarge) > (8192u >> halvings)) ++tooLarge;
+        return std::min(uint32_t(m_sf.m_accumulatedMipcount[tex->m_samplerFeedbackStamp].mipcount), allmipcount - std::min(tooLarge, allmipcount));
+      };
+      auto bytesAt = [&](uint32_t halvings) {
+        size_t bytes = 0;
+        for (const ManagedTexture* tex : prioritylist) {
+          uint32_t allmipcount = 0;
+          const uint32_t mipc = mipsAt(tex, halvings, allmipcount);
+          bytes += calcSizeForAsset(*tex->m_assetData, allmipcount - mipc, allmipcount);
+        }
+        return bytes;
+      };
+      // Detail goes at once, and comes back only when there has been room for it for a while.
+      static uint32_t halvings = 0, tightAt = 0;
+      size_t usedBytes = bytesAt(halvings);
+      while (usedBytes > budgetBytes && halvings < 7) {
+        usedBytes = bytesAt(++halvings);
+        tightAt = curframe;
+    }
+      if (halvings) {
+        if (bytesAt(halvings - 1) > budgetBytes / 100 * 85) tightAt = curframe;
+        else if (curframe - tightAt > 120) { usedBytes = bytesAt(--halvings); tightAt = curframe; }
           m_wasTextureBudgetPressure = true;
         }
-
+      for (ManagedTexture* tex : prioritylist) {
+        uint32_t allmipcount = 0;
+        tex->requestMips(mipsAt(tex, halvings, allmipcount));
         scheduleTextureLoad(tex, true);
       }
-      assert(usedBytes <= budgetBytes);
 
       // for debug report
       g_streamedTextures_budgetBytes = budgetBytes;
@@ -1668,6 +1671,7 @@ namespace dxvk {
     // micromaps, render targets and replacement geometry - while leaving the rest
     // of the heap to the application's own resources, which are accounted
     // separately and are not touched here.
+    VkDeviceSize textureCeilingMib = ~VkDeviceSize(0);
     if (RtxOptions::vramBudgetLimitMiB() > 0) {
       VkDeviceSize remixNonTextureMib = 0;
       for (uint32_t i = 0; i < memory.memoryHeapCount; i++) {
@@ -1687,10 +1691,7 @@ namespace dxvk {
       // the textures may claim; if those alone already exceed it, the texture
       // budget collapses to the floor below and textures get demoted.
       const VkDeviceSize limitMib = RtxOptions::vramBudgetLimitMiB();
-      const VkDeviceSize textureCeilingMib =
-        limitMib > remixNonTextureMib ? limitMib - remixNonTextureMib : 0;
-
-      availableMemorySizeMib = std::min(availableMemorySizeMib, textureCeilingMib);
+      textureCeilingMib = limitMib > remixNonTextureMib ? limitMib - remixNonTextureMib : 0;
     }
 
     if (!device->getCommon()->getResources().isResourceReady()) {
@@ -1719,6 +1720,8 @@ namespace dxvk {
 
 
     float percentage = std::clamp(RtxOptions::TextureManager::budgetPercentageOfAvailableVram(), 0, 100) / 100.f;
-    return std::max(size_t(wholeTextureBudgetMib * percentage), size_t(MinBudgetMib));
+    // Applied to the result. Taken off the free memory above, the textures in use would count on top
+    // of the ceiling, and the budget would follow them up and down.
+    return std::max(size_t(std::min(VkDeviceSize(wholeTextureBudgetMib * percentage), textureCeilingMib)), size_t(MinBudgetMib));
   }
 }

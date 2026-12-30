@@ -440,13 +440,13 @@ void storeColorOverlayedWithTextureResolutionCheckersInDebugView(vec3 colorValue
   }
 }
 
-uint8_t calcMipLevelAccessedForSamplerFeedback(SurfaceInteraction surfaceInteraction)
+uint8_t calcMipLevelAccessedForSamplerFeedback(vec2 gradientX, vec2 gradientY)
 {
   // assume fixed 4k size to report stable accessed mip for differently sized textures
   const uint2 fullBoxSize = uint2(4096, 4096);
 
-  vec2 ddx_tex = surfaceInteraction.textureGradientX * cb.upscaleFactor;
-  vec2 ddy_tex = surfaceInteraction.textureGradientY * cb.upscaleFactor;
+  vec2 ddx_tex = gradientX * cb.upscaleFactor;
+  vec2 ddy_tex = gradientY * cb.upscaleFactor;
   ddx_tex *= fullBoxSize;
   ddy_tex *= fullBoxSize;
   const float ddSq = max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex));
@@ -461,9 +461,24 @@ void storeSamplerFeedback(uint32_t samplerFeedbackStamp, SurfaceInteraction surf
     uint32_t oldvalue;
     InterlockedMin(
       SamplerFeedbackBuffer[samplerFeedbackStamp],
-      uint32_t(calcMipLevelAccessedForSamplerFeedback(surfaceInteraction)),
+      uint32_t(calcMipLevelAccessedForSamplerFeedback(surfaceInteraction.textureGradientX, surfaceInteraction.textureGradientY)),
       oldvalue);
   }
+}
+
+// Kenshi terrain layers have their own coordinates and textures. The
+// upper half of a layer's texture word is its feedback stamp.
+void kenshiTerrainStoreFeedback(uint packedTexture, vec2 gradientX, vec2 gradientY)
+{
+#if defined(RAY_TRACING_PRIMARY_RAY)
+  const uint stamp = packedTexture >> 16u;
+  if (stamp != uint(SAMPLER_FEEDBACK_INVALID))
+  {
+    uint32_t oldvalue;
+    InterlockedMin(SamplerFeedbackBuffer[stamp],
+      uint32_t(calcMipLevelAccessedForSamplerFeedback(gradientX, gradientY)), oldvalue);
+  }
+#endif
 }
 
 void overrideMaterialInteractionForEye(
@@ -1217,9 +1232,11 @@ bool kenshiProjectedTextureRead(bool triplanar, bool normalMap,
 }
 
 vec4 kenshiTerrainSampleLayer(
-  uint16_t textureIndex, uint16_t samplerIndex,
+  uint packedTexture, uint16_t samplerIndex,
   inout SurfaceInteraction surfaceInteraction, vec2 coordinates, vec2 gradientX, vec2 gradientY)
 {
+  const uint16_t textureIndex = uint16_t(packedTexture & 0xffffu);
+  kenshiTerrainStoreFeedback(packedTexture, gradientX, gradientY);
   const vec2 savedCoordinates = surfaceInteraction.textureCoordinates;
   const vec2 savedDx = surfaceInteraction.textureGradientX;
   const vec2 savedDy = surfaceInteraction.textureGradientY;
@@ -1489,7 +1506,7 @@ vec3 kenshiTerrainComposite(
 
   // Native computeBiome fades base/grass/slope/dirt RGB before roads and cliffs.
   // Colour fading applies even when this biome has no normal texture.
-  const float detailFade = saturate(cameraDistance * args.textureFade.w - 0.3f);
+  const float detailFade = saturate(cameraDistance * args.textureFade.w * cb.kenshiGroundFade - 0.3f);
   result = lerp(result, args.textureFade.rgb, detailFade);
   if (normalLoaded)
   {
@@ -2021,6 +2038,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // skin under them. Declared ahead of the character branch that fills it and the gloss site that reads
   // it.
   float kenshiHairGlossAttenuation = 1.0f;
+  // The metal of skeletons and chain shirts, in the blue channel of their masks.
+  // Bits 7 and 8 of the hair channels say where: 1 the shirt, 2 the body, 3 body
+  // and head.
+  float kenshiCharacterMetal = 0.0f;
+  // The gloss of a head is in its own texture's alpha; the game adds it to
+  // the body's, which is 0 there. Eyes are 1.
+  float kenshiHeadGloss = 0.0f;
+  const uint kenshiCharacterMetalIn =
+    (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_CHARACTER_HEAD) != 0
+      ? (uint(opaqueSurfaceMaterial.kenshiCharacterHairChannels) >> 7u) & 3u : 0u;
   if ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_COLOR_MASK) != 0
    && albedoOpacityLoaded)
   {
@@ -2162,9 +2189,18 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
         headMaskSample);
       surfaceInteraction.textureCoordinates = savedCoordinates;
       if (headLoaded)
+      {
         albedo += headSample.rgb;
+        // Above 0.968 a black pupil would count as a perfect mirror (roughnessThreshold).
+        // Eyes are glossy and take no skin tone. One human face has them at half gloss
+        // only, which smears the sun over the iris.
+        const bool eye = headMaskLoaded && headMaskSample.r < 0.1f && headSample.a > 0.45f;
+        kenshiHeadGloss = kenshiCharacterMetalIn == 3u ? headSample.a : eye ? 0.96f : min(headSample.a, 0.96f);
+      }
       if (headMaskLoaded)
         skinMask = headMaskSample.r;
+      if (kenshiCharacterMetalIn == 3u && headLoaded && headMaskLoaded)
+        kenshiCharacterMetal = headMaskSample.b;
     }
     else
     {
@@ -2174,14 +2210,18 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
           opaqueSurfaceMaterial.samplerIndex,
           surfaceInteraction,
           bodyMaskSample))
+      {
         skinMask = bodyMaskSample.r;
+        if (kenshiCharacterMetalIn >= 2u)
+          kenshiCharacterMetal = bodyMaskSample.b;
+      }
     }
     albedo *= vec3(1.0f) - surface.blendConstantRGB * skinMask;
 
     const uint hairChannels = uint(opaqueSurfaceMaterial.kenshiCharacterHairChannels);
-    const uint hairColorChannel = hairChannels & 7u;
-    const uint hairAlphaChannel = (hairChannels >> 3u) & 7u;
-    const uint beardAlphaChannel = (hairChannels >> 6u) & 7u;
+    const uint hairColorChannel = (hairChannels & 127u) % 5u;
+    const uint hairAlphaChannel = ((hairChannels & 127u) / 5u) % 5u;
+    const uint beardAlphaChannel = (hairChannels & 127u) / 25u;
     // The game attenuates a character's gloss where hair or beard covers
     // (`o0.w *= 1 - 0.6 * max(beardW, hairW)`). Collected here and applied with the gloss.
     float kenshiHairCoverage = 0.0f;
@@ -2250,6 +2290,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
       // The recolour mask is optional - a character with no colour map wears
       // the clothing texture untinted, which is what the game draws too.
+      float kenshiVestMetal = 0.0f;
       vec4 kenshiVestMaskSample;
       if (surfaceMaterialInteractionTextureReadHelper(
             opaqueSurfaceMaterial.emissiveColorTextureIndex,
@@ -2263,9 +2304,12 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
           opaqueSurfaceMaterial.albedoOpacityConstant.rgb * kenshiVestLum;
         kenshiClothing =
           lerp(kenshiClothing, kenshiVestTint, saturate(kenshiVestMaskSample.r));
+        if (kenshiCharacterMetalIn == 1u)
+          kenshiVestMetal = kenshiVestMaskSample.b;
       }
 
       kenshiVestCoverage = saturate(kenshiVestNormalSample.a);
+      kenshiCharacterMetal = lerp(kenshiCharacterMetal, kenshiVestMetal, kenshiVestCoverage);
       albedo = lerp(albedo, kenshiClothing, kenshiVestCoverage);
 
       // The gloss blends by the same coverage mask: Kenshi keeps a character's gloss in the diffuse alpha of
@@ -2273,7 +2317,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       // confirms nothing else - `mov o0.z, l(0)` writes metalness zero, and o0.w is this alpha. The character
       // shader declares no glossMult, so the object-gloss path never applies to characters.
       kenshiVestGloss = lerp(
-        albedoOpacityLoaded ? albedoOpacitySample.a : 0.0f,
+        (albedoOpacityLoaded ? albedoOpacitySample.a : 0.0f) + kenshiHeadGloss,
         kenshiVestSample.a,
         kenshiVestCoverage);
       kenshiVestGlossValid = true;
@@ -2811,7 +2855,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // they would inherit the non-zero legacy metallic constant.
   if (kenshiCharacterVest)
   {
-    metallic = 0.0f;
+    metallic = kenshiCharacterMetal;
   }
 
   metallic = saturate(metallic * cb.opaqueMaterialArgs.metallicScale + cb.opaqueMaterialArgs.metallicBias);

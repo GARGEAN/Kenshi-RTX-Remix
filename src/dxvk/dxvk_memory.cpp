@@ -31,6 +31,14 @@
 
 namespace dxvk {
 
+  // How long an empty block stays available, in milliseconds.
+  static constexpr uint64_t EmptyChunkMs = 2000;
+
+  static uint64_t emptyChunkClock() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+
   // V854: cumulative diagnostics only; no allocation ownership or policy state.
   static std::atomic<uint64_t> s_rtPlacementSearches { 0 }, s_rtPlacementReuses { 0 };
   static std::atomic<uint64_t> s_rtPlacementChanges { 0 }, s_rtAlignmentRescues { 0 };
@@ -420,6 +428,26 @@ DxvkMemory::DxvkMemory() { }
   
   DxvkMemoryAllocator::~DxvkMemoryAllocator() {
     memory_trace::record({ 'Z', 0, uint64_t(uintptr_t(this)) });
+    for (const auto& block : m_unusedBlocks)
+      m_vkd->vkFreeMemory(m_vkd->device(), block.memory, nullptr);
+  }
+
+
+  VkDeviceMemory DxvkMemoryAllocator::unusedImageMemory(const VkMemoryRequirements& need) {
+    std::lock_guard<dxvk::mutex> lock(m_unusedMutex);
+    for (const auto& block : m_unusedBlocks)
+      if (block.size >= need.size && (need.memoryTypeBits >> block.type & 1u)) return block.memory;
+    for (uint32_t type = 0; type < m_memProps.memoryTypeCount; ++type) {
+      if (!(need.memoryTypeBits >> type & 1u) || !(m_memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+      VkMemoryAllocateInfo info = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+      info.allocationSize = std::max<VkDeviceSize>(need.size, VkDeviceSize(24) << 20);
+      info.memoryTypeIndex = type;
+      VkDeviceMemory memory = VK_NULL_HANDLE;
+      if (m_vkd->vkAllocateMemory(m_vkd->device(), &info, nullptr, &memory) != VK_SUCCESS) continue;
+      m_unusedBlocks.push_back({ memory, info.allocationSize, type });
+      return memory;
+    }
+    throw DxvkError("DxvkMemoryAllocator: No memory for stored images");
   }
   
   
@@ -561,13 +589,19 @@ DxvkMemory::DxvkMemory() { }
       if (this->shouldFreeEmptyChunks(type->heap, size)) {
         // NV-DXVK start: use a per-memory-type mutex
         type->mutex.unlock();
-        this->freeEmptyChunks(type->heap);
+        this->freeEmptyChunks(type->heap, EmptyChunkMs);
         type->mutex.lock();
         // NV-DXVK end
       }
 
       DxvkDeviceMemory devMem = this->tryAllocDeviceMemory(
         type, flags, size, hints, dedAllocInfo, category);
+      if (devMem.memHandle == VK_NULL_HANDLE) {
+        type->mutex.unlock();
+        this->freeEmptyChunks(type->heap);
+        type->mutex.lock();
+        devMem = this->tryAllocDeviceMemory(type, flags, size, hints, dedAllocInfo, category);
+      }
 
       if (devMem.memHandle != VK_NULL_HANDLE)
         memory = DxvkMemory(this, nullptr, type, devMem.memHandle, 0, size, devMem.memPointer, category);
@@ -616,13 +650,20 @@ DxvkMemory::DxvkMemory() { }
         if (this->shouldFreeEmptyChunks(type->heap, chunkSize)) {
           // NV-DXVK start: use a per-memory-type mutex
           type->mutex.unlock();
-          this->freeEmptyChunks(type->heap);
+          this->freeEmptyChunks(type->heap, EmptyChunkMs);
           type->mutex.lock();
           // NV-DXVK end
         }
 
         for (uint32_t i = 0; i < 6 && (chunkSize >> i) >= size && !devMem.memHandle; i++)
           devMem = tryAllocDeviceMemory(type, flags, chunkSize >> i, hints, nullptr, category);
+
+        if (!devMem.memHandle) {
+          type->mutex.unlock();
+          this->freeEmptyChunks(type->heap);
+          type->mutex.lock();
+          devMem = tryAllocDeviceMemory(type, flags, chunkSize, hints, nullptr, category);
+        }
 
         if (devMem.memHandle) {
           Rc<DxvkMemoryChunk> chunk = new DxvkMemoryChunk(this, type, devMem, hints);
@@ -760,8 +801,30 @@ DxvkMemory::DxvkMemory() { }
       // freed are prioritized for allocations to reduce memory pressure.
       type->chunks.erase(std::remove(type->chunks.begin(), type->chunks.end(), chunkRef));
 
-      if (!this->shouldFreeChunk(type, chunkRef))
+      // Above the policy limit, a block that ran empty would go back to the
+      // driver at once, and per-frame data such as BVH scratch would fetch it
+      // again a frame later. Give blocks some time to be reused.
+      chunkRef->m_emptySince = emptyChunkClock();
         type->chunks.push_back(std::move(chunkRef));
+      this->trimEmptyChunks(type);
+    }
+  }
+
+
+  void DxvkMemoryAllocator::trimEmptyChunks(DxvkMemoryType* type) {
+    const uint64_t now = emptyChunkClock();
+    for (size_t i = type->chunks.size(); i-- > 0; ) {
+      const Rc<DxvkMemoryChunk> chunk = type->chunks[i];
+      if (chunk->isEmpty() && now - chunk->m_emptySince > EmptyChunkMs && this->shouldFreeChunk(type, chunk))
+        type->chunks.erase(type->chunks.begin() + i);
+    }
+  }
+
+
+  void DxvkMemoryAllocator::trimEmptyChunks() {
+    for (uint32_t i = 0; i < m_memProps.memoryTypeCount; i++) {
+      std::lock_guard<dxvk::mutex> lock(m_memTypes[i].mutex);
+      this->trimEmptyChunks(&m_memTypes[i]);
     }
   }
   
@@ -947,7 +1010,9 @@ DxvkMemory::DxvkMemory() { }
   }
 
   void DxvkMemoryAllocator::freeEmptyChunks(
-    const DxvkMemoryHeap*       heap) {
+    const DxvkMemoryHeap*       heap,
+          uint64_t              minimumMs) {
+    const uint64_t now = emptyChunkClock();
     for (uint32_t i = 0; i < m_memProps.memoryTypeCount; i++) {
       DxvkMemoryType* type = &m_memTypes[i];
       
@@ -960,7 +1025,7 @@ DxvkMemory::DxvkMemory() { }
 
       type->chunks.erase(
         std::remove_if(type->chunks.begin(), type->chunks.end(),
-          [] (const Rc<DxvkMemoryChunk>& chunk) { return chunk->isEmpty(); }),
+          [&] (const Rc<DxvkMemoryChunk>& chunk) { return chunk->isEmpty() && now - chunk->m_emptySince >= minimumMs; }),
         type->chunks.end());
     }
   }

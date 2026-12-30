@@ -303,7 +303,113 @@ vec3 kenshiFogUnlitColour(uint vi)
   return cb.kenshiFogVolumeColour[vi].rgb * cb.kenshiFogScatterScale * light;
 }
 
-void sampleKenshiFogMedium(vec3 from, vec3 to, float fromDistance, float lightingRange,
+// The part of a ray inside a volume, on top of the given limits. False if none.
+// The volume can be tested a little larger than it is.
+bool kenshiFogInterval(uint vi, vec3 from, vec3 direction, float grow, inout float nearT, inout float farT)
+{
+  const uint type = uint(cb.kenshiFogVolumeParams0[vi].z);
+  if (type == 1u)
+  {
+    const vec3 origin = from + cb.kenshiFogVolumeParams1[vi].xyz;
+    for (uint pi = 0; pi < 7u; ++pi)
+    {
+      const vec4 plane = cb.kenshiFogVolumePlanes[vi * 7u + pi];
+      const float distanceToPlane = plane.w + grow - dot(plane.xyz, origin);
+      const float denominator = dot(plane.xyz, direction);
+      if (abs(denominator) < 1e-8f)
+      {
+        if (distanceToPlane < 0.0f)
+          farT = -1.0f;
+      }
+      else if (denominator < 0.0f)
+        nearT = max(nearT, distanceToPlane / denominator);
+      else
+        farT = min(farT, distanceToPlane / denominator);
+      if (farT <= nearT)
+        return false;
+    }
+  }
+  else if (type == 2u)
+  {
+    const vec4 sphere = cb.kenshiFogVolumePlanes[vi * 7u];
+    const vec3 relativeOrigin = from - sphere.xyz;
+    const float b = dot(relativeOrigin, direction);
+    const float discriminant = b * b - dot(relativeOrigin, relativeOrigin) + (sphere.w + grow) * (sphere.w + grow);
+    if (discriminant <= 0.0f)
+      return false;
+    const float root = sqrt(discriminant);
+    nearT = max(nearT, -b - root);
+    farT = min(farT, -b + root);
+  }
+  else if (type == 3u)
+  {
+    const vec4 base = cb.kenshiFogVolumePlanes[vi * 7u];
+    const vec4 axis = cb.kenshiFogVolumePlanes[vi * 7u + 1u];
+    if (base.w <= 0.0f || axis.w <= 0.0f)
+      return false;
+    const vec3 relative = from - base.xyz;
+    const float along = dot(relative, axis.xyz);
+    const float slope = dot(direction, axis.xyz);
+    const vec3 radial = relative - axis.xyz * along;
+    const vec3 radialDirection = direction - axis.xyz * slope;
+    const float a = dot(radialDirection, radialDirection);
+    const float b = dot(radial, radialDirection);
+    const float c = dot(radial, radial) - (base.w + grow) * (base.w + grow);
+    if (a < 1e-8f)
+    {
+      if (c > 0.0f)
+        return false;
+    }
+    else
+    {
+      const float discriminant = b * b - a * c;
+      if (discriminant <= 0.0f)
+        return false;
+      const float root = sqrt(discriminant);
+      nearT = max(nearT, (-b - root) / a);
+      farT = min(farT, (-b + root) / a);
+    }
+    if (abs(slope) < 1e-8f)
+    {
+      if (along < -grow || along > axis.w + grow)
+        return false;
+    }
+    else
+    {
+      const float cap0 = (-grow - along) / slope;
+      const float cap1 = (axis.w + grow - along) / slope;
+      nearT = max(nearT, min(cap0, cap1));
+      farT = min(farT, max(cap0, cap1));
+    }
+  }
+  else
+    return false;
+  return farT > nearT;
+}
+
+// One bit for each volume a view ray meets anywhere, and for each it meets
+// within the march, as most lie far beyond. A march step then only looks at
+// those. They are tested slightly larger, to allow for rounding.
+uint kenshiFogVolumesOnRay(vec3 from, vec3 direction, float range, float marchRange, out uint marched)
+{
+  uint found = 0u;
+  marched = 0u;
+  for (uint vi = 0; vi < cb.kenshiFogVolumeCount; ++vi)
+  {
+    const float grow = 1.0f + range * 1e-4f;
+    float nearT = 0.0f;
+    float farT = range + grow;
+    if (kenshiFogInterval(vi, from, direction, grow, nearT, farT))
+    {
+      found |= 1u << vi;
+      if (nearT <= marchRange + grow)
+        marched |= 1u << vi;
+    }
+  }
+  return found;
+}
+
+void sampleKenshiFogMedium(uint volumes, vec3 from, vec3 to, float fromDistance, float lightingRange,
   inout float accumulatedThickness[KENSHI_FOG_MAX_VOLUMES],
   out float extinction, out vec3 scattering, out vec3 unlitSource)
 {
@@ -315,99 +421,67 @@ void sampleKenshiFogMedium(vec3 from, vec3 to, float fromDistance, float lightin
     return;
   const vec3 direction = (to - from) / segmentLength;
 
-  for (uint vi = 0; vi < cb.kenshiFogVolumeCount; ++vi)
+  while (volumes != 0u)
   {
-    const uint type = uint(cb.kenshiFogVolumeParams0[vi].z);
+    const uint vi = firstbitlow(volumes);
+    volumes &= volumes - 1u;
+    // A volume that is already complete adds nothing more.
+    if (accumulatedThickness[vi] >= 1.0f)
+      continue;
     float nearT = 0.0f;
     float farT = segmentLength;
-    if (type == 1u)
+    // Four-point Gauss integration of the shaped density, after clipping to
+    // the actual volume. Thin volumes cannot disappear between march samples.
+    const vec2 innerSide = vec2(-0.3399810436f, 0.3399810436f);
+    const vec2 outerSide = vec2(-0.8611363116f, 0.8611363116f);
+    float middle, halfLength;
+    vec4 density; // inner near and far, outer near and far
+    if (uint(cb.kenshiFogVolumeParams0[vi].z) == 1u)
     {
       const vec3 origin = from + cb.kenshiFogVolumeParams1[vi].xyz;
+      vec2 inside[7];
+      [unroll]
       for (uint pi = 0; pi < 7u; ++pi)
       {
         const vec4 plane = cb.kenshiFogVolumePlanes[vi * 7u + pi];
-        const float distanceToPlane = plane.w - dot(plane.xyz, origin);
-        const float denominator = dot(plane.xyz, direction);
-        if (abs(denominator) < 1e-8f)
-        {
-          if (distanceToPlane < 0.0f)
-            farT = -1.0f;
-        }
-        else if (denominator < 0.0f)
-          nearT = max(nearT, distanceToPlane / denominator);
+        inside[pi] = vec2(plane.w - dot(plane.xyz, origin), dot(plane.xyz, direction));
+        if (abs(inside[pi].y) < 1e-8f)
+          farT = inside[pi].x < 0.0f ? -1.0f : farT;
+        else if (inside[pi].y < 0.0f)
+          nearT = max(nearT, inside[pi].x / inside[pi].y);
         else
-          farT = min(farT, distanceToPlane / denominator);
+          farT = min(farT, inside[pi].x / inside[pi].y);
       }
-    }
-    else if (type == 2u)
-    {
-      const vec4 sphere = cb.kenshiFogVolumePlanes[vi * 7u];
-      const vec3 relativeOrigin = from - sphere.xyz;
-      const float b = dot(relativeOrigin, direction);
-      const float discriminant = b * b - dot(relativeOrigin, relativeOrigin) + sphere.w * sphere.w;
-      if (discriminant <= 0.0f)
+      if (farT <= nearT)
         continue;
-      const float root = sqrt(discriminant);
-      nearT = max(nearT, -b - root);
-      farT = min(farT, -b + root);
-    }
-    else if (type == 3u)
-    {
-      const vec4 base = cb.kenshiFogVolumePlanes[vi * 7u];
-      const vec4 axis = cb.kenshiFogVolumePlanes[vi * 7u + 1u];
-      if (base.w <= 0.0f || axis.w <= 0.0f)
-        continue;
-      const vec3 relative = from - base.xyz;
-      const float along = dot(relative, axis.xyz);
-      const float slope = dot(direction, axis.xyz);
-      const vec3 radial = relative - axis.xyz * along;
-      const vec3 radialDirection = direction - axis.xyz * slope;
-      const float a = dot(radialDirection, radialDirection);
-      const float b = dot(radial, radialDirection);
-      const float c = dot(radial, radial) - base.w * base.w;
-      if (a < 1e-8f)
-      {
-        if (c > 0.0f)
-          continue;
+      middle = (nearT + farT) * 0.5f;
+      halfLength = (farT - nearT) * 0.5f;
+      const vec4 at = vec4(middle) + halfLength * vec4(innerSide, outerSide);
+      const float edgeBlur = max(0.0f, cb.kenshiFogVolumeParams0[vi].y);
+      density = vec4(1.0f);
+      if (edgeBlur > 0.0f)
+        {
+        [unroll]
+        for (uint pi = 0; pi < 7u; ++pi)
+          density *= saturate((vec4(inside[pi].x) - inside[pi].y * at) * edgeBlur);
+        }
       }
       else
       {
-        const float discriminant = b * b - a * c;
-        if (discriminant <= 0.0f)
+      if (!kenshiFogInterval(vi, from, direction, 0.0f, nearT, farT))
           continue;
-        const float root = sqrt(discriminant);
-        nearT = max(nearT, (-b - root) / a);
-        farT = min(farT, (-b + root) / a);
+      middle = (nearT + farT) * 0.5f;
+      halfLength = (farT - nearT) * 0.5f;
+      const vec3 centre = from + direction * middle;
+      const vec3 innerOffset = direction * (halfLength * innerSide.y);
+      const vec3 outerOffset = direction * (halfLength * outerSide.y);
+      density = vec4(kenshiFogShapeDensity(vi, centre - innerOffset), kenshiFogShapeDensity(vi, centre + innerOffset),
+        kenshiFogShapeDensity(vi, centre - outerOffset), kenshiFogShapeDensity(vi, centre + outerOffset));
       }
-      if (abs(slope) < 1e-8f)
-      {
-        if (along < 0.0f || along > axis.w)
-          continue;
-      }
-      else
-      {
-        const float cap0 = -along / slope;
-        const float cap1 = (axis.w - along) / slope;
-        nearT = max(nearT, min(cap0, cap1));
-        farT = min(farT, max(cap0, cap1));
-      }
-    }
-    else
-      continue;
-
-    if (farT <= nearT)
-      continue;
-    // Four-point Gauss integration of the shaped density, after clipping to
-    // the actual volume. Thin volumes cannot disappear between march samples.
-    const float middle = (nearT + farT) * 0.5f;
-    const float halfLength = (farT - nearT) * 0.5f;
-    const vec3 centre = from + direction * middle;
-    const vec3 innerOffset = direction * (halfLength * 0.3399810436f);
-    const vec3 outerOffset = direction * (halfLength * 0.8611363116f);
-    const float innerNear = kenshiFogShapeDensity(vi, centre - innerOffset);
-    const float innerFar = kenshiFogShapeDensity(vi, centre + innerOffset);
-    const float outerNear = kenshiFogShapeDensity(vi, centre - outerOffset);
-    const float outerFar = kenshiFogShapeDensity(vi, centre + outerOffset);
+    const float innerNear = density.x;
+    const float innerFar = density.y;
+    const float outerNear = density.z;
+    const float outerFar = density.w;
     const float shape = 0.3260725774f * (innerNear + innerFar)
       + 0.1739274226f * (outerNear + outerFar);
     // Weight the occupied part of this segment, not its endpoint or the surface
@@ -447,14 +521,14 @@ void sampleKenshiFogMedium(vec3 from, vec3 to, float fromDistance, float lightin
 
 // Continue the existing per-volume thickness beyond the lighting grid. No
 // froxel lookup is made here; the original Kenshi colour supplies the radiance.
-void integrateKenshiFogUnlitTail(vec3 from, vec3 to,
+void integrateKenshiFogUnlitTail(uint volumes, vec3 from, vec3 to,
   inout float accumulatedThickness[KENSHI_FOG_MAX_VOLUMES],
   inout vec3 radiance, inout vec3 transmittance, inout float kenshiTransmittance)
 {
   const float segmentLength = length(to - from);
   float extinction;
   vec3 scattering, unlitSource;
-  sampleKenshiFogMedium(from, to, 0.0f, 0.0f, accumulatedThickness, extinction, scattering, unlitSource);
+  sampleKenshiFogMedium(volumes, from, to, 0.0f, 0.0f, accumulatedThickness, extinction, scattering, unlitSource);
   const float opticalDepth = extinction * segmentLength;
   const float transmission = exp(-opticalDepth);
   const float integral = opticalDepth < 1e-4f ? 1.0f - opticalDepth * 0.5f

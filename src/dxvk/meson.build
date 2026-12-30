@@ -211,6 +211,8 @@ dxvk_src = files([
   'rtx_render/rtx_camera_manager.h',
   'rtx_render/rtx_composite.cpp',
   'rtx_render/rtx_composite.h',
+  'rtx_render/rtx_sharc.cpp',
+  'rtx_render/rtx_kenshi_world.cpp',
   'rtx_render/rtx_context.cpp',
   'rtx_render/rtx_context.h',
   'rtx_render/rtx_debug_view.cpp',

@@ -32,6 +32,8 @@
 namespace dxvk {
 
   class D3D11DeviceContext;
+  struct DrawParameters;
+  namespace kenshi_parts { struct Draw; }
 
   class D3D11Rtx {
   public:
@@ -635,6 +637,10 @@ namespace dxvk {
                     UINT replayFirstInstance = 0,
                     UINT replayInstanceCount = 1,
                     bool requireExactPositionCapture = false);
+    // D3d11_kenshi_parts.inl: the short way for parts of characters.
+    bool PrepareKenshiPart(const kenshi_parts::Draw& part, DrawCallState& out);
+    void SubmitKenshiPart(kenshi_parts::Draw& part, DrawCallState&& dcs);
+    void FinishKenshiPart(kenshi_parts::Draw& part, DrawCallState& dcs, const DrawParameters& params, bool plain, bool restorable);
     void BeginNativeRasterDrawRouting();
     void SubmitInstancedDraw(bool indexed, UINT count, UINT start, INT base,
                              UINT instanceCount, UINT startInstance);

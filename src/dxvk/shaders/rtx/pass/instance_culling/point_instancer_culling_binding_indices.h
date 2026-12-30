@@ -25,13 +25,16 @@
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/utility/shader_types.h"
 
-struct PointInstancerCullingConstants {
+// One entry per batch. All batches share a single dispatch, so entries are
+// found by their first instance number.
+struct PointInstancerBatchArgs {
   mat4 objectToWorld;         // Column-major object-to-world matrix for this instancer
   mat4 prevObjectToWorld;     // Column-major previous-frame object-to-world (for motion vectors)
-  vec3 cameraPosition;
-  float cullingRadius;        // Maximum distance from camera before culling
-  uint totalInstanceCount;    // Number of input transforms
+  uint firstInstance;         // First thread of this batch
+  uint instanceCount;         // Number of input transforms
+  uint firstTransform;        // Index of the first input transform
   uint baseSurfaceIndex;      // surfaceIndexOfFirstInstance for instanceCustomIndex
+  float cullingRadius;        // Maximum distance from camera before culling
   float fadeStartRadius;      // Distance at which density starts reducing (0 = no fade)
   uint customIndexFlags;      // Upper bits of instanceCustomIndex (material type, view model flag)
   uint instanceMask;          // 8-bit visibility mask for this instance
@@ -39,9 +42,29 @@ struct PointInstancerCullingConstants {
   uint blasRefLo;             // Lower 32 bits of BLAS device address
   uint blasRefHi;             // Upper 32 bits of BLAS device address
   uint instanceBufferOffset;  // Byte offset of first placeholder in the TLAS instance buffer
-  uint pad0;
-  uint pad1;
-  uint pad2;
+  vec3 boundsCentre;          // Of the mesh, in object space
+  float boundsRadius;         // 0 keeps every instance, wherever it is
+  // An instance shrinks to nothing where it covers this many output
+  // pixels, beyond and within the distance ownRange. 0 = off
+  float sizeLimit;
+  float ownSizeLimit;
+  float ownRange;
+  float range;                // and it shrinks towards this distance
+  uint firstPlace;            // Which of the transforms are drawn, in the list of places. ~0u = all, in order
+  uint openedPlaces;          // So many transforms at the start belong to buildings that are cut open
+  uint pad1, pad2;
+};
+
+struct PointInstancerCullingConstants {
+  vec3 cameraPosition;
+  uint batchCount;
+  uint totalInstanceCount;    // Over all batches
+  float offscreenPixels;      // Out of view, instances that would cover fewer pixels are left out. 0 = off
+  float focal;                // Output pixels covered by one unit at distance one
+  float shadowReach;          // How many radii out of view an instance can still cast its shadow into it
+  vec4 viewPlanes[4];         // Sides of the view, pointing inwards
+  float keepDistance;         // Nothing is left out up to here
+  uint pad0, pad1, pad2;
 };
 
 #define POINT_INSTANCER_CULLING_BINDING_CONSTANTS         50
@@ -49,6 +72,8 @@ struct PointInstancerCullingConstants {
 #define POINT_INSTANCER_CULLING_BINDING_INSTANCE_BUFFER   52
 #define POINT_INSTANCER_CULLING_BINDING_SURFACE_BUFFER    53
 #define POINT_INSTANCER_CULLING_BINDING_MATERIAL_BUFFER   54
+#define POINT_INSTANCER_CULLING_BINDING_BATCHES           55
+#define POINT_INSTANCER_CULLING_BINDING_PLACES            56
 
 #define POINT_INSTANCER_CULLING_MIN_BINDING  POINT_INSTANCER_CULLING_BINDING_CONSTANTS
 

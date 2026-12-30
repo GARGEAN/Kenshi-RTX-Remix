@@ -25,6 +25,7 @@
 #include "dxvk_scoped_annotation.h"
 #include "rtx_render/rtx_ray_reconstruction.h"
 #include "rtx_render/rtx_texture_manager.h"
+#include "rtx_render/rtx_sharc.h"
 #include "rtx_render/rtx_neural_radiance_cache.h"
 #include "rtx_render/rtx_rtxdi_rayquery.h"
 #include "rtx_render/rtx_restir_gi_rayquery.h"
@@ -284,6 +285,24 @@ namespace dxvk {
           DxvkMemoryStats::Category category,
 // NV-DXVK start: add debug names to VkImage objects
           const char *name) {
+    if (createInfo.stored) {
+      try {
+        Rc<DxvkImage> image = new DxvkImage(this, createInfo, m_objects.memoryManager(), memoryType, category, name);
+        DxvkBufferCreateInfo info;
+        info.size = image->storeSize();
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        info.inSystemMemory = true;
+        image->setStore(this->createBuffer(info, 0, category, "stored texture"));
+        return image;
+      } catch (const DxvkError& e) {
+        Logger::warn(str::format("DxvkDevice: ", e.message(), ". Using an ordinary image."));
+        DxvkImageCreateInfo ordinary = createInfo;
+        ordinary.stored = false;
+        return new DxvkImage(this, ordinary, m_objects.memoryManager(), memoryType, category, name);
+      }
+    }
     return new DxvkImage(this, createInfo, m_objects.memoryManager(), memoryType, category, name);
 // NV-DXVK end
   }
@@ -551,6 +570,7 @@ namespace dxvk {
     m_demodulate(device),
     m_neeCache(device),
     m_neuralRadianceCache(device),
+    m_sharc(device),
     m_primaryDirectLightDenoiser(device, DenoiserType::DirectLight),
     m_primaryIndirectLightDenoiser(device, DenoiserType::IndirectLight),
     m_primaryCombinedLightDenoiser(device, DenoiserType::DirectAndIndirectLight),

@@ -82,6 +82,7 @@ namespace dxvk {
 
   private:
     Rc<DxvkContext> m_ctx;
+    int m_measured = -1;
   };
 
   class __ScopedQueueAnnotation {

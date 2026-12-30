@@ -27,6 +27,7 @@
 #include "rtx/utility/packing.slangh"
 #include "rtx/algorithm/resolve.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
+#include "rtx/algorithm/shadow_terminator.slangh"
 
 static const uint visibilityModeNone = 0;
 static const uint visibilityModeAccurateHitDistance = (1 << 0);        // Return the closest hit and not just any opaque hit
@@ -34,6 +35,7 @@ static const uint visibilityModeEnableTranslucentMaterials = (1 << 1); // Evalua
 static const uint visibilityModeDisableCulling = (1 << 2);             // Disable backface culling on triangles (ignoring the game's original winding and culling mode specifications).
 static const uint visibilityModeEnableSubsurfaceMaterials = (1 << 3);  // Enable subsurface materials or skip them
 static const uint visibilityModeEnablePom = (1 << 4);                  // Enable parallax occlusion mapping visibility
+static const uint visibilityModeCoarseCutouts = (1 << 6);              // Leaf outlines as the opacity maps have them, at any distance
 static const uint visibilityModeOpaqueOnly = (1 << 5);                 // Only query visibility for opaque only, no alphatest/blend
 
 // Visibility Helper Functions
@@ -41,6 +43,16 @@ static const uint visibilityModeOpaqueOnly = (1 << 5);                 // Only q
 // Returns the attenuation factor for the surface, i.e. (1.0 - opacity)
 vec3 handleVisibilityVertex<let VisibilityMode : uint>(Ray ray, RayHitInfo rayHitInfo, const bool usePreviousTLAS)
 {
+  // Leaves and other plain cutouts need one texture read, not a material.
+  if (!usePreviousTLAS)
+  {
+    const float opacity = cutoutOpacity(rayHitInfo, ray.origin, ray.direction, ray.coneRadius, ray.spreadAngle);
+    if (opacity != cutoutUndecided)
+    {
+      return vec3(1.0f - opacity);
+    }
+  }
+
   RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
   
   if (usePreviousTLAS)
@@ -281,7 +293,21 @@ struct VisibilityResult {
   float hitDistance;
   bool hasOpaqueHit;
   bool hasPOMHit;
+  uint hitSurfaceIndex;
 };
+
+#ifdef SHADOW_TERMINATOR_FIX_ALLOWED
+// Whether a hit surface is the one the ray started from. The ground is many pieces, all of them one surface here.
+bool isSameShadowTerminatorSurface(uint startSurfaceIndex, uint hitSurfaceIndex)
+{
+  if (startSurfaceIndex == SURFACE_INDEX_INVALID || hitSurfaceIndex == SURFACE_INDEX_INVALID)
+  {
+    return false;
+  }
+
+  return startSurfaceIndex == hitSurfaceIndex || (isKenshiGround(startSurfaceIndex) && isKenshiGround(hitSurfaceIndex));
+}
+#endif
 
 VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   Ray visibilityRay,
@@ -326,10 +352,13 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   result.hitDistance = visibilityRay.tMax;
   result.hasOpaqueHit = false;
   result.hasPOMHit = false;
+  result.hitSurfaceIndex = SURFACE_INDEX_INVALID;
 
   uint rayFlags = (VisibilityMode & visibilityModeAccurateHitDistance)
     ? RAY_FLAG_NONE
     : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+
+  rayFlags |= coarseCutoutRayFlags((VisibilityMode & visibilityModeCoarseCutouts) != 0 ? 1.0f : visibilityRay.spreadAngle);
 
   // Note: Enable culling of backfacing triangles only if culling is actually desired on this visibility ray.
   if (cb.enableCullingSecondaryRays)
@@ -395,6 +424,11 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
       }
       result.hitDistance = rayQuery.CommittedRayT();
       result.hasOpaqueHit = true;
+      result.hitSurfaceIndex = (rayQuery.CommittedInstanceID() & CUSTOM_INDEX_SURFACE_MASK) + rayQuery.CommittedGeometryIndex();
+      if (usePreviousTLAS)
+      {
+        result.hitSurfaceIndex = uint(surfaceMapping[result.hitSurfaceIndex]) & SURFACE_INDEX_INVALID;
+      }
 
       // If we already went through a portal, add the path segment before the portal
       if (expectedRayPortalIndex == invalidRayPortalIndex)
@@ -524,7 +558,38 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   }
 #endif
 
+#ifdef SHADOW_TERMINATOR_FIX_ALLOWED
+  // The ray starts on the triangle, as any other. Only where the same surface then hides the point close by,
+  // though its smooth shape faces the light, a second ray starts from that smooth shape and decides.
+  const vec3 lightDirection = visibilityRay.direction;
+  bool mayHideItself = minimalSurfaceInteraction.shadowTerminatorOffset > 0.0f
+    && dot(minimalSurfaceInteraction.geometryNormal, lightDirection) > 0.0f;
+  VisibilityResult result;
+
+  [loop]
+  while (true)
+  {
+    result = traceVisibilityRay<VisibilityMode>(visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace, hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation);
+
+    if (!mayHideItself || !result.hasOpaqueHit || result.hitDistance >= minimalSurfaceInteraction.shadowTerminatorReach
+     || !isSameShadowTerminatorSurface(minimalSurfaceInteraction.shadowTerminatorSurfaceIndex, result.hitSurfaceIndex))
+    {
+      break;
+    }
+
+    mayHideItself = false;
+    visibilityRay.origin += minimalSurfaceInteraction.shadowTerminatorOffset * minimalSurfaceInteraction.geometryNormal;
+    const vec3 toLight = targetPosition - visibilityRay.origin;
+    visibilityRay.direction = safeNormalize(toLight, lightDirection);
+    visibilityRay.tMax = length(toLight) * tMaxFactor;
+  }
+
+  // Shading and pdf belong to the point on the triangle.
+  visibilityRay.direction = lightDirection;
+  result.rayDirection = lightDirection;
+#else
   VisibilityResult result = traceVisibilityRay<VisibilityMode>(visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace, hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation);
+#endif
 
   // We want to calculate the attenuation from the light to the surface - which is why we use targetPosition (light) and neg-direction (light to surface)
   result.attenuation *= calcVolumetricAttenuation(cb.volumeArgs, none, false, result.hitDistance, targetPosition, -visibilityRay.direction);

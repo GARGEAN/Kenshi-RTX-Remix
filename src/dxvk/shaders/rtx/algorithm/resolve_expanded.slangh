@@ -154,8 +154,20 @@ void TraceRayCustom<payload_t : IBasePayloadState>(
         currentRay                                                                        \
       );                                                                                  \
                                                                                           \
+      /* See-through parts of cutouts do not stop the ray. Nothing is a candidate       */\
+      /* here while the feature is off, as the ray is then forced opaque.              */ \
       while (rayQuery.Proceed())                                                          \
       {                                                                                   \
+        if (rayQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)                    \
+        {                                                                                 \
+          RayHitInfo candidateHitInfo;                                                    \
+          RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(candidateHitInfo, rayQuery)             \
+          if (!cutoutIsOpen(candidateHitInfo, currentRay.Origin, currentRay.Direction,    \
+                            payload.coneRadius, payload.cutoutSpreadAngle))               \
+          {                                                                               \
+            rayQuery.CommitNonOpaqueTriangleHit();                                        \
+          }                                                                               \
+        }                                                                                 \
       };                                                                                  \
                                                                                           \
       /* Construct hit info from the hit */                                               \

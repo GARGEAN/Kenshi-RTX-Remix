@@ -874,6 +874,8 @@ struct RtOpaqueSurfaceMaterial {
     return m_albedoOpacityTextureIndex;
   }
 
+  uint16_t getSamplerFeedbackStamp() const { return m_samplerFeedbackStamp; }
+
   bool isKenshiTerrain() const { return m_kenshiTerrainBlend; }
   uint32_t getKenshiTerrainSetIndex() const { return m_secondaryTextureIndex; }
 
@@ -2017,7 +2019,8 @@ struct LegacyMaterialData {
   uint8_t alphaTestReferenceValue = 0;
   VkCompareOp alphaTestCompareOp = VkCompareOp::VK_COMPARE_OP_ALWAYS;
 
-  DxvkBlendMode blendMode;
+  // Must be cleared, or parts of the direct scene turn see-through at random.
+  DxvkBlendMode blendMode = {};
 
   // Capture-side counterpart of the RtSurface fields; see D3D11ColorSource.
   D3D11ColorSource colorSource = D3D11ColorSource::Texture;
@@ -2148,6 +2151,7 @@ struct LegacyMaterialData {
     Vector4 overlayMult = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
     float brightnessFix = 1.0f;
     Vector4 textureFade = Vector4(0.0f, 0.0f, 0.0f, 0.0f);
+    Vector2 heightWarp = Vector2(0.0f, 0.0f);
   };
   // CPU-only shared ownership follows prepared draws, queued commands and BlasEntry input materials. The
   // lookup tables keep weak references. Copying a draw copies two handles, not the large biome payload;

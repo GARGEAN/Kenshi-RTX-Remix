@@ -475,8 +475,36 @@ namespace dxvk {
                       "CompositeArgs volume cap must match the bridge-side store");
 
         kenshi_fog::Volume volumes[kenshi_fog::kMaxFogVolumes];
-        const uint32_t volumeCount =
+        uint32_t volumeCount =
           kenshi_fog::Store::get().snapshot(volumes, kenshi_fog::kMaxFogVolumes);
+
+        // The shapes are far larger than the view, so the game draws most of the
+        // world's. Leave out those that no pixel can see: the whole view lies
+        // outside of one of their planes.
+        {
+          const RtCamera& camera = sceneManager.getCamera();
+          const Vector3 eye = camera.getPosition();
+          const Matrix4 toView(camera.getProjectionToView()), toWorld(camera.getViewToWorld());
+          Vector3 corners[5] = { eye, eye, eye, eye, eye };
+          for (uint32_t i = 0; i < 4; ++i) {
+            // A little wider than the screen for the jitter, as long as the world.
+            const Vector4 p = toView * Vector4(i & 1 ? 1.05f : -1.05f, i & 2 ? 1.05f : -1.05f, 0.5f, 1.f);
+            corners[i + 1] = eye + normalize((toWorld * Vector4(p.x / p.w, p.y / p.w, p.z / p.w, 0.f)).xyz()) * 4.e5f;
+          }
+          uint32_t kept = 0;
+          for (uint32_t vi = 0; vi < volumeCount; ++vi) {
+            const kenshi_fog::Volume& v = volumes[vi];
+            bool seen = true;
+            for (uint32_t pi = 0; v.type == kenshi_fog::Type_Block && pi < 7 && seen; ++pi) {
+              seen = false;
+              for (const Vector3& c : corners)
+                seen |= !(v.planes[pi][3] + 10.f < v.planes[pi][0] * (c.x + v.worldOffset[0])
+                  + v.planes[pi][1] * (c.y + v.worldOffset[1]) + v.planes[pi][2] * (c.z + v.worldOffset[2]));
+            }
+            if (seen) volumes[kept++] = v;
+          }
+          volumeCount = kept;
+        }
 
         compositeArgs.kenshiFogVolumeCount =
           KenshiOptions::kenshiFogVolumes() ? volumeCount : 0u;

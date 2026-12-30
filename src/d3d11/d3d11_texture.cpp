@@ -3,6 +3,7 @@
 #include "d3d11_gdi.h"
 #include "d3d11_texture.h"
 #include "../util/util_kenshi_vram_census.h"
+#include "../dxvk/rtx_render/rtx_kenshi_residency.h"
 
 #include "../dxvk/imgui/dxvk_imgui.h"
 
@@ -242,6 +243,15 @@ namespace dxvk {
       imageName = "d3d11 tex staging";
     else if (m_desc.Usage == D3D11_USAGE_IMMUTABLE)
       imageName = "d3d11 tex immutable";
+
+    // Most of the game's textures are never sampled by the path tracer. Those
+    // that are get a copy in video memory while in use. The first condition keeps
+    // to textures of objects: the interface has no mip levels.
+    imageInfo.stored = m_desc.MipLevels > 1 && vkImage == VK_NULL_HANDLE && m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_NONE
+      && (m_desc.Usage == D3D11_USAGE_DEFAULT || m_desc.Usage == D3D11_USAGE_IMMUTABLE)
+      && m_desc.BindFlags == D3D11_BIND_SHADER_RESOURCE && !m_desc.CPUAccessFlags && !(m_desc.MiscFlags & ~D3D11_RESOURCE_MISC_TEXTURECUBE)
+      && m_desc.SampleDesc.Count == 1 && m_dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+      && uint64_t(m_desc.Width) * m_desc.Height * m_desc.ArraySize >= 512u * 512u && kenshi_residency::wanted();
 
     if (vkImage == VK_NULL_HANDLE)
       m_image = m_device->GetDXVKDevice()->createImage(imageInfo, memoryProperties, DxvkMemoryStats::Category::AppTexture, imageName);

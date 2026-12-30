@@ -292,7 +292,10 @@ RAB_Surface RAB_GetGBufferSurface(ivec2 pixel, bool previousFrame)
   // NOTE: SHADOW_TERMINATOR_FIX_ALLOWED is enabled only for direct lighting passes. Terminator offset must not be present on primary, indirect, volumetrics etc.
   if (cb.shadowTerminatorEnableOffset)
   {
-    surface.minimalSurfaceInteraction.shadowTerminatorOffset = SharedTerminatorFix[pixel];
+    const vec2 terminatorFix = SharedTerminatorFix[pixel];
+    surface.minimalSurfaceInteraction.shadowTerminatorOffset = terminatorFix.x;
+    surface.minimalSurfaceInteraction.shadowTerminatorReach = terminatorFix.y;
+    surface.minimalSurfaceInteraction.shadowTerminatorSurfaceIndex = SharedSurfaceIndex[pixel];
   }
 #endif
   surface.opaqueSurfaceMaterialInteraction.shadingNormal = signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(PrimaryWorldShadingNormal[pixel]));
@@ -554,7 +557,10 @@ RAB_Surface RAB_GetSurfaceForTemporalBiasCorrection(RAB_Surface currentSurface, 
         // because, if a base sample has the offset, but a temporal sample doesn't,
         // then we introduce a bias (e.g. overbright) during resampling
         // because of the difference of illumination on them
-        temporalSurface.minimalSurfaceInteraction.shadowTerminatorOffset = SharedTerminatorFixPrevious[prevPixelID];
+        // The surface index stays the current one: hits in the previous scene are mapped to it.
+        const vec2 terminatorFix = SharedTerminatorFixPrevious[prevPixelID];
+        temporalSurface.minimalSurfaceInteraction.shadowTerminatorOffset = terminatorFix.x;
+        temporalSurface.minimalSurfaceInteraction.shadowTerminatorReach = terminatorFix.y;
       }
 #endif
     }
@@ -787,7 +793,7 @@ bool RAB_TraceGISampleVisibility(RAB_Surface surface, RAB_Surface neighborSurfac
   uint8_t portalID = ReSTIRGI_PortalID2BitTo8Bit(reservoir.getPortalID());
   if (portalID == RTXDI_INVALID_PORTAL_INDEX || portalID < numPortals)
   {
-    uint8_t rayMask = OBJECT_MASK_OPAQUE | (surface.objectMask & OBJECT_MASK_ALL_DYNAMIC);
+    uint8_t rayMask = OBJECT_MASK_OPAQUE | indirectObjectMask(surface.objectMask);
     rayMask |= (cb.enableIndirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
 
     const float3 dstPosition = reservoir.getVisibilityPoint(neighborSurface.minimalSurfaceInteraction.position);

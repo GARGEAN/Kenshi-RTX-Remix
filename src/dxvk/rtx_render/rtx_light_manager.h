@@ -91,7 +91,10 @@ public:
   // lifetime and culling even when a V849 profile moved the light itself.
   void addGameLight(Dx11LightType type, const RtLight& light, float kenshiCullRadius = 0.0f,
                     const Vector3& kenshiOrigin = Vector3());
-  RtLight* addLight(const RtLight& light, const RtLightAntiCullingType antiCullingType);
+  // Kenshi's complete set of lights follows (see SceneManager::setKenshiLights).
+  void beginKenshiLights(bool complete);
+  // identified: the light carries its own identity, so it is never taken for another one close by.
+  RtLight* addLight(const RtLight& light, const RtLightAntiCullingType antiCullingType, bool identified = false);
   RtLight* addLight(const RtLight& light, const DrawCallState& drawCallState, const RtLightAntiCullingType antiCullingType);
 
   // Externally tracked lights are lights whose lifecycle (creation, update, removal) is managed externally, rather than the

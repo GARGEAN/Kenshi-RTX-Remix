@@ -114,7 +114,7 @@ layout(r32f, binding = GBUFFER_BINDING_PRIMARY_POSITION_ERROR_OUTPUT)
 RWTexture2D<float> PrimaryPositionError;
 
 [[vk::binding(GBUFFER_BINDING_SHARED_SHADOW_TERMINATOR_FIX_OUTPUT)]]
-RWTexture2D<float> SharedTerminatorFix;
+RWTexture2D<float2> SharedTerminatorFix;
 
 // Secondary Surface Outputs (Coherent/Stochastic)
 // World Shading Normal, View Direction, Cone Radius, and World Position/World

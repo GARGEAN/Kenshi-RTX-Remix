@@ -63,6 +63,7 @@ python.dxvk-cache
 # Build output and downloaded SDKs: produced locally, never committed.
 /nv-private/
 /submodules/_downloads/
+/submodules/sharc/
 *.obj
 *.bak_*
 *_backup

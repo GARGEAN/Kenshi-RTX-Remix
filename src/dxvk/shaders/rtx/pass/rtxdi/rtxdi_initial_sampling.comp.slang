@@ -32,6 +32,8 @@
 #define RAB_HAS_CURRENT_GBUFFER 1
 #define RAB_HAS_RTXDI_RESERVOIRS 1
 #define RTXDI_DEFER_INITIAL_VISIBILITY 1
+// Without it this pass drops the light wherever the offset is needed, and the picture gets lines.
+#define SHADOW_TERMINATOR_FIX_ALLOWED 1
 
 #include "rtx/pass/common_bindings.slangh"
 #include "rtx/pass/rtxdi/rtxdi_reuse_bindings.slangh"

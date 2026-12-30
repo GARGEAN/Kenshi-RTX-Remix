@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dxvk_buffer.h"
 #include "dxvk_descriptor.h"
 #include "dxvk_format.h"
 #include "dxvk_memory.h"
@@ -72,6 +73,11 @@ namespace dxvk {
 
     // Shared handle info
     DxvkSharedHandleInfo sharing;
+
+    // The contents live in a buffer in system memory. The image itself has
+    // no memory of its own: whoever samples it uses a copy (rtx_kenshi_residency.h).
+    // Copies and uploads through DxvkContext reach the buffer.
+    bool stored = false;
     
     size_t hash() const {
       DxvkHashState result;
@@ -344,7 +350,51 @@ namespace dxvk {
      * \returns The memory size of the image
      */
     VkDeviceSize memSize() const {
-      return m_image.memory.length();
+      return m_info.stored ? m_storeSize : m_image.memory.length();
+    }
+
+    // Where a subresource of a stored image is. Tightly packed, the
+    // layers of a mip level follow each other.
+    struct Stored {
+      VkDeviceSize offset;      // of the given texel in the buffer
+      VkDeviceSize rowPitch, layerPitch;
+    };
+
+    bool stored() const {
+      return m_info.stored;
+    }
+
+    const Rc<DxvkBuffer>& store() const {
+      return m_store;
+    }
+
+    VkDeviceSize storeSize() const {
+      return m_storeSize;
+    }
+
+    Stored storedAt(uint32_t mip, uint32_t layer, VkOffset3D texel = {}) const {
+      const auto* format = this->formatInfo();
+      const VkExtent3D blocks = util::computeBlockCount(this->mipLevelExtent(mip), format->blockSize);
+      Stored result;
+      result.rowPitch = VkDeviceSize(blocks.width) * format->elementSize;
+      result.layerPitch = result.rowPitch * blocks.height;
+      result.offset = m_storeMips[mip] + layer * result.layerPitch
+        + uint32_t(texel.y) / format->blockSize.height * result.rowPitch
+        + uint32_t(texel.x) / format->blockSize.width * format->elementSize;
+      return result;
+    }
+
+    void setStore(Rc<DxvkBuffer> store) {
+      m_store = std::move(store);
+    }
+
+    // Counts changes of a stored image, so that its copies can follow.
+    void noteWrite() {
+      ++m_writes;
+    }
+
+    uint32_t writes() const {
+      return m_writes.load();
     }
 
     // NV-DXVK start: Hashes to identify textures.
@@ -408,6 +458,10 @@ namespace dxvk {
     XXH64_hash_t          m_descriptorHash = 0;
     // NV-DXVK end
     bool m_shared = false;
+    std::atomic<uint32_t> m_writes = { 0u };
+    Rc<DxvkBuffer> m_store;
+    VkDeviceSize m_storeSize = 0;
+    std::vector<VkDeviceSize> m_storeMips;
 
     GpuMemoryTracker m_tracker;
 

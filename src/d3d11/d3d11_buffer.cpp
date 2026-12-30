@@ -4,6 +4,7 @@
 
 #include "../dxvk/dxvk_data.h"
 #include "../util/util_kenshi_vram_census.h"
+#include "../dxvk/rtx_render/rtx_kenshi_residency.h"
 
 namespace dxvk {
   
@@ -93,8 +94,15 @@ namespace dxvk {
       : (bind & D3D11_BIND_CONSTANT_BUFFER) ? 3u
       : (bind & D3D11_BIND_UNORDERED_ACCESS) ? 5u
       : (bind & D3D11_BIND_SHADER_RESOURCE) ? 4u : 6u;
-    m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, GetMemoryFlags(), DxvkMemoryStats::Category::AppBuffer, kBufferNames[usageRow][roleColumn]);
+    // The path tracer copies a mesh once. Its source needs no video memory.
+    info.inSystemMemory = (pDesc->Usage == D3D11_USAGE_DEFAULT || pDesc->Usage == D3D11_USAGE_IMMUTABLE)
+      && (bind == D3D11_BIND_VERTEX_BUFFER || bind == D3D11_BIND_INDEX_BUFFER) && !pDesc->CPUAccessFlags && !pDesc->MiscFlags
+      && pDesc->ByteWidth >= (32u << 10) && kenshi_residency::meshesWanted();
+    m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, info.inSystemMemory ? VkMemoryPropertyFlags(0) : GetMemoryFlags(),
+      DxvkMemoryStats::Category::AppBuffer, kBufferNames[usageRow][roleColumn]);
     m_mapped = m_buffer->getSliceHandle();
+    if (pDesc->ByteWidth <= (32u << 20)) // larger ones never had a copy
+      m_own = static_cast<uint8_t*>(m_buffer->cachedSystemMemoryPtr());
 
     m_mapMode = DetermineMapMode();
 

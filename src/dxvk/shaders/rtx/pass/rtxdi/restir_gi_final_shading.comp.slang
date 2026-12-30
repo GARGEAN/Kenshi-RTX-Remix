@@ -172,7 +172,7 @@ void main(uint2 threadIndex : SV_DispatchThreadID, uint2 LocalIndex : SV_GroupTh
     uint8_t portalID = ReSTIRGI_PortalID2BitTo8Bit(spatialReservoir.getPortalID());
     if (portalID == invalidRayPortalIndex || portalID < cb.numActiveRayPortals)
     {
-      uint8_t rayMask = OBJECT_MASK_OPAQUE | (geometryFlags.objectMask & OBJECT_MASK_ALL_DYNAMIC);
+      uint8_t rayMask = OBJECT_MASK_OPAQUE | indirectObjectMask(geometryFlags.objectMask);
       rayMask |= (cb.enableIndirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
 
       // Use non-zero cone spread angle to reduce noise if there are alpha tested objects, like the fences in the portal game.

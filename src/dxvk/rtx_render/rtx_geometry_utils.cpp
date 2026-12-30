@@ -38,6 +38,7 @@
 
 #include "rtx_context.h"
 #include "rtx_options.h"
+#include "rtx_kenshi_residency.h"
 
 #include "rtx/pass/view_model/view_model_correction_binding_indices.h"
 #include "rtx/pass/opacity_micromap/bake_opacity_micromap_binding_indices.h"
@@ -353,15 +354,22 @@ namespace dxvk {
       memcpy(cb.mapPtr(0), &params, sizeof(SkinningArgs));
       ctx->getCommandList()->trackResource<DxvkAccess::Write>(cb.buffer());
 
+      // Read every frame, so not from system memory.
+      const auto& input = drawCallState.getGeometryData();
+      const DxvkBufferSlice positions = kenshi_residency::slice(ctx, input.positionBuffer);
+      const DxvkBufferSlice normals = kenshi_residency::slice(ctx, input.normalBuffer);
+      const DxvkBufferSlice weights = kenshi_residency::slice(ctx, input.blendWeightBuffer);
+      const DxvkBufferSlice indices = kenshi_residency::slice(ctx, input.blendIndicesBuffer);
+
       ctx->bindResourceBuffer(BINDING_SKINNING_CONSTANTS, cb);
       ctx->bindResourceBuffer(BINDING_POSITION_OUTPUT, geo.positionBuffer);
-      ctx->bindResourceBuffer(BINDING_POSITION_INPUT, drawCallState.getGeometryData().positionBuffer);
+      ctx->bindResourceBuffer(BINDING_POSITION_INPUT, positions);
       ctx->bindResourceBuffer(BINDING_NORMAL_OUTPUT, geo.normalBuffer);
-      ctx->bindResourceBuffer(BINDING_NORMAL_INPUT, drawCallState.getGeometryData().normalBuffer);
-      ctx->bindResourceBuffer(BINDING_BLEND_WEIGHT_INPUT, drawCallState.getGeometryData().blendWeightBuffer);
+      ctx->bindResourceBuffer(BINDING_NORMAL_INPUT, normals);
+      ctx->bindResourceBuffer(BINDING_BLEND_WEIGHT_INPUT, weights);
 
-      if (drawCallState.getGeometryData().blendIndicesBuffer.defined())
-        ctx->bindResourceBuffer(BINDING_BLEND_INDICES_INPUT, drawCallState.getGeometryData().blendIndicesBuffer);
+      if (indices.defined())
+        ctx->bindResourceBuffer(BINDING_BLEND_INDICES_INPUT, indices);
 
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SkinningShader::getShader());
 
@@ -589,10 +597,14 @@ namespace dxvk {
     ctx->bindResourceBuffer(BINDING_BAKE_OPACITY_MICROMAP_TEXCOORD_INPUT, geo.texcoordBuffer);
     if (desc.compactTexcoords != nullptr)
       ctx->bindResourceBuffer(BINDING_BAKE_OPACITY_MICROMAP_TEXCOORD_INPUT, DxvkBufferSlice(desc.compactTexcoords));
-    ctx->bindResourceView(BINDING_BAKE_OPACITY_MICROMAP_OPACITY_INPUT, opacityTexture.getImageView(), nullptr);
+    const Rc<DxvkImageView> opacityView = kenshi_residency::view(ctx, opacityTexture.getImageViewRc(), true);
+    const Rc<DxvkImageView> secondaryOpacityView = secondaryOpacityTexture
+      ? kenshi_residency::view(ctx, secondaryOpacityTexture->getImageViewRc(), true) : opacityView;
+    kenshi_residency::finishCopies(ctx);
+    ctx->bindResourceView(BINDING_BAKE_OPACITY_MICROMAP_OPACITY_INPUT, opacityView, nullptr);
     ctx->bindResourceSampler(BINDING_BAKE_OPACITY_MICROMAP_OPACITY_INPUT, opacitySampler);
     ctx->bindResourceView(BINDING_BAKE_OPACITY_MICROMAP_SECONDARY_OPACITY_INPUT,
-                          secondaryOpacityTexture ? secondaryOpacityTexture->getImageView() : opacityTexture.getImageView(), nullptr);
+                          secondaryOpacityView, nullptr);
     ctx->bindResourceSampler(BINDING_BAKE_OPACITY_MICROMAP_SECONDARY_OPACITY_INPUT, secondaryOpacitySampler);
     ctx->bindResourceBuffer(BINDING_BAKE_OPACITY_MICROMAP_BINDING_SURFACE_DATA_INPUT,
                             DxvkBufferSlice(device()->getCommon()->getSceneManager().getSurfaceBuffer()));

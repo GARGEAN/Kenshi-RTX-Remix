@@ -208,6 +208,12 @@ public:
   // can skip redundant GPU uploads (e.g. surface materials).
   bool wasSceneUnchangedThisFrame() const { return m_sceneUnchangedThisFrame; }
 
+  // Number of slots from here to the end of a point instancer's run, or 0 if
+  // this slot carries its own CPU data.
+  uint32_t pointInstancerCopies(uint32_t slot) const;
+  // Uploads one entry per surface slot, leaving out point instancer copies.
+  void writeSurfaceSlots(const Rc<DxvkContext>& ctx, const Rc<DxvkBuffer>& buffer, const uint8_t* data, size_t slotSize) const;
+
   void removeInstanceFromBucketCache(RtInstance* instance);
   void invalidateOpacityMicromapBindings() { m_ommBindPending = true; }
 
@@ -230,6 +236,7 @@ private:
     std::vector<uint32_t> kenshiBloodGPUData;
     std::vector<uint32_t> surfaceIndexMapping;
     uint32_t previousFrameSurfaceCount = 0; // Tracks last frame's surface count for mapping coverage
+    std::vector<uint32_t> uploadedPrefixSum, uploadedPrefixSumLastFrame; // what the GPU buffers hold
   } uploadSurfaceDataFuncState;
 
   void buildBlases(Rc<DxvkContext> ctx, DxvkBarrierSet& execBarriers,
@@ -264,6 +271,7 @@ private:
 
   // GPU-driven PointInstancer culling batches, recorded per frame in mergeInstancesIntoBlas
   std::vector<PointInstancerBatch> m_pointInstancerBatches;
+  mutable size_t m_pointInstancerHint = 0; // the batch pointInstancerCopies found last
 
   // Number of VkAccelerationStructureInstanceKHR slots reserved for PointInstancer
   // instances in each TLAS type.  These slots are NOT stored in m_mergedInstances —

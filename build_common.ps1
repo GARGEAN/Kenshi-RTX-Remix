@@ -1056,6 +1056,7 @@ function PerformBuild {
   Ensure-DxvkDependencies -SourceDir $SourceDir -FetchDependencies $FetchDependencies -TimeoutSeconds $DepsTimeoutSeconds
   if ($Architecture -eq 'x64') {
     & (Join-Path $SourceDir 'scripts-common\ensure-fg-runtime.ps1') -VerifyOnly:(-not $FetchDependencies)
+    & (Join-Path $SourceDir 'scripts-common\ensure-sharc.ps1') -VerifyOnly:(-not $FetchDependencies)
   }
   $availableOptions = Get-MesonOptionNames -SourceDir $SourceDir
   Write-Host "[build] Starting $Architecture build for $BuildFlavour..." -ForegroundColor Cyan

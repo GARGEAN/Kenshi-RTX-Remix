@@ -1,0 +1,65 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/sharc/sharc_args.h"
+#include "rtx/pass/sharc/sharc_binding_indices.h"
+
+layout(binding = SHARC_BINDING_CONSTANTS)
+ConstantBuffer<SharcArgs> sharcArgs;
+
+#include "rtx/pass/sharc/sharc_sdk.slangh"
+
+layout(binding = SHARC_BINDING_HASH)
+RWStructuredBuffer<HashGridKey> SharcHash;
+
+layout(binding = SHARC_BINDING_ACCUMULATION)
+RWStructuredBuffer<SharcAccumulationData> SharcAccumulation;
+
+layout(binding = SHARC_BINDING_RESOLVED)
+RWStructuredBuffer<SharcPackedData> SharcResolved;
+
+#if SHARC_UPDATE
+// The per-tile vertex records, as planes of dwords (layout in sharc_update.slangh). The update
+// writes them, and sharc_update_flush consumes and resets them.
+layout(binding = SHARC_BINDING_DEFERRED_VERTICES)
+RWStructuredBuffer<uint> SharcDeferredVertices;
+#endif
+
+SharcParameters makeSharcParameters() {
+  SharcParameters p;
+  p.hashGridParameters.cameraPosition = sharcArgs.cameraPosition;
+  p.hashGridParameters.logarithmBase = SHARC_GRID_LOGARITHM_BASE;
+  p.hashGridParameters.sceneScale = sharcArgs.gridScale;
+  p.hashGridParameters.levelBias = 0.0f;
+  p.hashGridData.capacity = sharcArgs.capacity;
+  p.hashGridData.hashEntriesBuffer = SharcHash;
+  p.accumulationBuffer = SharcAccumulation;
+  p.resolvedBuffer = SharcResolved;
+  p.radianceScale = sharcArgs.radianceScale;
+  return p;
+}
+
+// Render space to cache space.
+vec3 sharcPosition(vec3 position) {
+  return position + sharcArgs.positionOffset;
+}

@@ -80,6 +80,7 @@ namespace dxvk {
                                                     // the data structure access simple (i.e. with a linear index, it's just an offset in array)
     mutable uint32_t    m_frameLastUsed                   = UINT32_MAX;
     mutable uint32_t    m_frameLastUsedForSamplerFeedback = UINT32_MAX;
+    mutable uint32_t    m_frameLastUsedWithoutFeedback    = UINT32_MAX; // by a material that cannot report its detail
 
   public:
     bool hasUploadedMips(uint32_t requiredMips, bool exact) const;

@@ -35,6 +35,10 @@
 #include "rtx/concept/ray_portal/ray_portal.slangh"
 #include "rtx/algorithm/view_distance.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
+#if defined(RAY_TRACING_PRIMARY_RAY) && defined(RESOLVE_OPACITY_LIGHTING_APPROXIMATION)
+#define KENSHI_PARTICLE_LAYERS
+#include "rtx/algorithm/kenshi_particles.slangh"
+#endif
 
 #ifndef GBUFFER_FEATURE_OBJECT_PICKING
 #define GBUFFER_FEATURE_OBJECT_PICKING 1
@@ -903,7 +907,14 @@ void resolveVertexUnorderedParticles<
 #endif
 
 #ifdef RAY_TRACING_PRIMARY_RAY
+#ifdef KENSHI_PARTICLE_LAYERS
+  KenshiParticleLayers kenshiLayers = KenshiParticleLayers::create();
+  KenshiParticleFeedback kenshiFeedback = { SAMPLER_FEEDBACK_INVALID, 255u };
+  // No sprite may be left out, or which one is would change every frame.
+  const uint kMaxUnorderedResolveSteps = cb.kenshiParticleLayers != 0u ? 1024 : 128;
+#else
   const uint kMaxUnorderedResolveSteps = 128;
+#endif
 #else
   const uint kMaxUnorderedResolveSteps = 32;
 #endif
@@ -1026,6 +1037,33 @@ void resolveVertexUnorderedParticles<
     }
 
     const Surface surface = surfaces[uint(rayInteraction.surfaceIndex)];
+
+#ifdef KENSHI_PARTICLE_LAYERS
+    // Dust, smoke, fire and rain, see kenshi_particles.slangh.
+    if (cb.kenshiParticleLayers != 0u && isTriangle)
+    {
+      bool kenshiSeen;
+      if (kenshiParticleAdd(surface, uint(rayInteraction.surfaceIndex), rayInteraction.materialType, rayHitInfo, ray,
+            kenshiLayers, kenshiFeedback, kenshiSeen))
+      {
+        if (kenshiSeen)
+        {
+          surfaceIndex = rayInteraction.surfaceIndex;
+#ifndef GBUFFER_PSR
+          if (GBUFFER_FEATURE_OBJECT_PICKING && numInteractions == 0 && cb.enableObjectPicking != 0)
+          {
+            InterlockedCompareStore(
+              PrimaryObjectPicking[pixelCoordinate],
+              OBJECT_PICKING_INVALID,
+              surface.objectPickingValue);
+          }
+#endif
+          numInteractions += 1;
+        }
+        continue;
+      }
+    }
+#endif
 
     if (isTriangle)
     {
@@ -1153,6 +1191,12 @@ void resolveVertexUnorderedParticles<
     return;
   }
 
+#ifdef KENSHI_PARTICLE_LAYERS
+  // Blended on their own, the few other surfaces in this structure follow below.
+  const float kenshiThrough = kenshiLayers.resolve(ray, portalSpace, radianceAttenuation, emissiveRadiance);
+  radianceAttenuation *= kenshiThrough;
+#endif
+
 #ifdef UNORDERED_RESOLVE_WBOIT
   emissiveRadiance += kenshiRainRadianceSum;
 
@@ -1267,7 +1311,14 @@ void resolveVertexUnordered<
   uint maxSortOrder = 0;
   // TODO[REMIX-3080] Unusued for now, will be needed for normal blending
   // f16mat3 worldToDecalTangent = f16mat3(0);
+#ifdef KENSHI_PARTICLE_LAYERS
+  KenshiParticleLayers kenshiLayers = KenshiParticleLayers::create();
+  KenshiParticleFeedback kenshiFeedback = { SAMPLER_FEEDBACK_INVALID, 255u };
+  // No sprite may be left out, or which one is would change every frame.
+  const uint kMaxUnorderedResolveSteps = cb.kenshiParticleLayers != 0u ? 1024 : 128;
+#else
   const uint kMaxUnorderedResolveSteps = 128;
+#endif
 #else
   float minDecalSample = -1.f;
   uint maxOpaqueSortOrder = 0;
@@ -1406,6 +1457,33 @@ void resolveVertexUnordered<
     }
 
     const Surface surface = surfaces[uint(rayInteraction.surfaceIndex)]; 
+
+#ifdef KENSHI_PARTICLE_LAYERS
+    // Dust, smoke, fire and rain, see kenshi_particles.slangh.
+    if (ENABLE_PARTICLES && cb.kenshiParticleLayers != 0u && isTriangle)
+    {
+      bool kenshiSeen;
+      if (kenshiParticleAdd(surface, uint(rayInteraction.surfaceIndex), rayInteraction.materialType, rayHitInfo, ray,
+            kenshiLayers, kenshiFeedback, kenshiSeen))
+      {
+        if (kenshiSeen)
+        {
+          surfaceIndex = rayInteraction.surfaceIndex;
+#ifndef GBUFFER_PSR
+          if (GBUFFER_FEATURE_OBJECT_PICKING && numInteractions == 0 && cb.enableObjectPicking != 0)
+          {
+            InterlockedCompareStore(
+              PrimaryObjectPicking[pixelCoordinate],
+              OBJECT_PICKING_INVALID,
+              surface.objectPickingValue);
+          }
+#endif
+          numInteractions += 1;
+        }
+        continue;
+      }
+    }
+#endif
 
     if (isTriangle)
       surfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
@@ -1627,6 +1705,12 @@ void resolveVertexUnordered<
 
   if (ENABLE_PARTICLES)
   {
+#ifdef KENSHI_PARTICLE_LAYERS
+  // Blended on their own, the few other surfaces in this structure follow below.
+  const float kenshiThrough = kenshiLayers.resolve(ray, portalSpace, radianceAttenuation, emissiveRadiance);
+  radianceAttenuation *= kenshiThrough;
+#endif
+
 #ifdef UNORDERED_RESOLVE_WBOIT
   emissiveRadiance += kenshiRainRadianceSum;
 
@@ -1810,4 +1894,5 @@ RESOLVE(                                                     \
 #undef TRACE_FUNCTION
 #endif
 
+#include "rtx/algorithm/cutout_traversal.slangh"
 #include "resolve_expanded.slangh"

@@ -33,7 +33,7 @@ SamplerCube<float3> SkyProbe;
 Texture2D<float> SharedIntegrationSurfacePdf;
 
 [[vk::binding(INTEGRATE_DIRECT_BINDING_SHARED_SHADOW_TERMINATOR_FIX_INPUT)]]
-Texture2D<float> SharedTerminatorFix;
+Texture2D<float2> SharedTerminatorFix;
 
 [[vk::binding(INTEGRATE_DIRECT_BINDING_SHARED_MATERIAL_DATA0_INPUT)]]
 Texture2D<uint> SharedMaterialData0;

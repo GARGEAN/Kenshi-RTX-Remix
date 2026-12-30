@@ -119,9 +119,30 @@
 #include <rtx_shaders/integrate_nee.h>
 #include <rtx_shaders/visualize_nee.h>
 
+// SHaRC
+#include <rtx_shaders/integrate_indirect_sharc_update.h>
+#include <rtx_shaders/integrate_indirect_sharc_query.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_ser.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_miss.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_closestHit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_pom_closestHit.h>
+#include <rtx_shaders/integrate_indirect_sharc_update_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_ser_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_miss_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_closestHit_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_pom_closestHit_wboit.h>
+
+// Cutouts tested while the ray travels
+#include <rtx_shaders/integrate_indirect_cutout_anyHit.h>
+#include <rtx_shaders/integrate_indirect_nrc_cutout_anyHit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_cutout_anyHit.h>
+
 #include "dxvk_scoped_annotation.h"
 #include "rtx_opacity_micromap_manager.h"
 #include "rtx_neural_radiance_cache.h"
+#include "rtx_sharc.h"
+#include "rtx/pass/sharc/sharc_binding_indices.h"
 
 namespace dxvk {
 
@@ -199,11 +220,84 @@ namespace dxvk {
       END_PARAMETER()
     };
 
+    // The SHaRC stages run the same integrator, without NRC or ReSTIR GI.
+    class IntegrateIndirectSharcBaseShader : public IntegrateIndirectRayGenShader {
+    protected:
+      static void add(std::vector<DxvkResourceSlot>& slots, uint32_t binding, VkDescriptorType type, VkImageViewType view, VkAccessFlags access) {
+        slots.push_back(DxvkResourceSlot { binding, type, view, access });
+      }
+      static void addBuffer(std::vector<DxvkResourceSlot>& slots, uint32_t binding, VkAccessFlags access) {
+        add(slots, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_IMAGE_VIEW_TYPE_MAX_ENUM, access);
+      }
+      static void drop(std::vector<DxvkResourceSlot>& slots, std::initializer_list<uint32_t> bindings) {
+        slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const DxvkResourceSlot& slot) {
+          return std::find(bindings.begin(), bindings.end(), slot.slot) != bindings.end();
+        }), slots.end());
+      }
+      static std::vector<DxvkResourceSlot> baseSlots() {
+        auto slots = IntegrateIndirectRayGenShader::getResourceSlots();
+        drop(slots, {
+          INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA0_INPUT, INTEGRATE_INDIRECT_BINDING_NRC_UPDATE_PATH_DATA0_INPUT,
+          INTEGRATE_INDIRECT_BINDING_NRC_PATH_DATA1_INPUT, INTEGRATE_INDIRECT_BINDING_NRC_UPDATE_PATH_DATA1_INPUT,
+          INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_RG_INPUT, INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_GBUFFER_SURFACE_RADIANCE_B_INPUT,
+          INTEGRATE_INDIRECT_BINDING_NRC_QUERY_PATH_INFO_INPUT_OUTPUT, INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_PATH_INFO_INPUT_OUTPUT,
+          INTEGRATE_INDIRECT_BINDING_NRC_TRAINING_PATH_VERTICES_INPUT_OUTPUT, INTEGRATE_INDIRECT_BINDING_NRC_QUERY_RADIANCE_PARAMS_INPUT_OUTPUT,
+          INTEGRATE_INDIRECT_BINDING_NRC_COUNTERS_INPUT_OUTPUT, INTEGRATE_INDIRECT_BINDING_RESTIR_GI_RESERVOIR_OUTPUT,
+          INTEGRATE_INDIRECT_BINDING_RESTIR_GI_RADIANCE_OUTPUT, INTEGRATE_INDIRECT_BINDING_RESTIR_GI_HIT_GEOMETRY_OUTPUT });
+        add(slots, SHARC_BINDING_CONSTANTS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_IMAGE_VIEW_TYPE_MAX_ENUM, 0);
+        return slots;
+      }
+    };
+
+    class IntegrateIndirectSharcQueryShader : public IntegrateIndirectSharcBaseShader {
+    public:
+      static std::vector<DxvkResourceSlot> getResourceSlots() {
+        auto slots = baseSlots();
+        addBuffer(slots, SHARC_BINDING_HASH, VK_ACCESS_SHADER_READ_BIT);
+        addBuffer(slots, SHARC_BINDING_RESOLVED, VK_ACCESS_SHADER_READ_BIT);
+        return slots;
+      }
+    };
+
+    // The update owns no screen output and no NEE cache feedback.
+    class IntegrateIndirectSharcUpdateShader : public IntegrateIndirectSharcBaseShader {
+    public:
+      static std::vector<DxvkResourceSlot> getResourceSlots() {
+        constexpr VkAccessFlags readWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        auto slots = baseSlots();
+        drop(slots, { INTEGRATE_INDIRECT_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_OUTPUT, INTEGRATE_INDIRECT_BINDING_NEE_CACHE_TASK });
+        for (auto& slot : slots) {
+          if (slot.slot == INTEGRATE_INDIRECT_BINDING_NEE_CACHE_THREAD_TASK) slot.access = VK_ACCESS_SHADER_READ_BIT;
+        }
+        addBuffer(slots, SHARC_BINDING_HASH, readWrite);
+        addBuffer(slots, SHARC_BINDING_ACCUMULATION, readWrite);
+        addBuffer(slots, SHARC_BINDING_RESOLVED, VK_ACCESS_SHADER_READ_BIT);
+        addBuffer(slots, SHARC_BINDING_DEFERRED_VERTICES, readWrite);
+        add(slots, INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA0_INPUT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_IMAGE_VIEW_TYPE_2D, 0);
+        add(slots, INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA1_INPUT, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_IMAGE_VIEW_TYPE_2D, 0);
+        return slots;
+      }
+    };
+
     class IntegrateIndirectClosestHitShader : public ManagedShader {
 
       BEGIN_PARAMETER()
       END_PARAMETER()
     };
+
+    class IntegrateIndirectAnyHitShader : public ManagedShader {
+
+      BEGIN_PARAMETER()
+      END_PARAMETER()
+    };
+
+    // The same any hit shader goes with every closest hit variant.
+    void setAnyHit(DxvkRaytracingPipelineShaders& shaders, const Rc<DxvkShader>& anyHit) {
+      for (auto& group : shaders.groups) {
+        if (group.closestHitShader != nullptr)
+          group.anyHitShader = anyHit;
+      }
+    }
 
     class IntegrateIndirectMissShader : public ManagedShader {
 
@@ -348,6 +442,12 @@ namespace dxvk {
       const bool nrcEnabled = RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache;
       const bool wboitEnabled = RtxOptions::wboitEnabled();
 
+      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::Sharc && RtxSharc::checkIsSupported(device())) {
+        pipelineManager.registerRaytracingShaders(getSharcUpdatePipelineShaders(ommEnabled, wboitEnabled));
+        pipelineManager.registerRaytracingShaders(getSharcQueryPipelineShaders(serEnabled, ommEnabled, false, wboitEnabled));
+        return;
+      }
+
       for (int32_t includesPortals = portalsEnabled; includesPortals >= 0; includesPortals--) {
         // Prewarm POM on and off, as that can change based on game content (if nothing in the frame has a height texture, then POM turns off)
         for (int32_t pomEnabled = 1; pomEnabled >= 0; pomEnabled--) {
@@ -387,6 +487,9 @@ namespace dxvk {
         break;
       case IntegrateIndirectMode::NeuralRadianceCache:
         KENSHI_DIAGNOSTIC_INFO("[RTX] Integrate Indirect Mode: Neural Radiance Cache - activated");
+        break;
+      case IntegrateIndirectMode::Sharc:
+        KENSHI_DIAGNOSTIC_INFO("[RTX] Integrate Indirect Mode: SHaRC - activated");
         break;
       }
     }
@@ -494,6 +597,28 @@ namespace dxvk {
     const bool pomEnabled = rtOutput.m_raytraceArgs.pomMode != DisplacementMode::Off && RtxOptions::Displacement::enableIndirectHit();
     const bool neeCacheEnabled = NeeCachePass::enable();
     const bool wboitEnabled = RtxOptions::wboitEnabled();
+
+    RtxSharc& sharc = ctx->getCommonObjects()->metaSharc();
+    if (RtxOptions::integrateIndirectMode() != IntegrateIndirectMode::Sharc) {
+      sharc.release();
+    } else if (sharc.prepare(*ctx, rtOutput)) {
+      ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA0_INPUT, rtOutput.m_sharedMaterialData0.view, nullptr);
+      ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA1_INPUT, rtOutput.m_sharedMaterialData1.view, nullptr);
+      sharc.bindResources(*ctx);
+      {
+        ScopedGpuProfileZone(ctx, "SHaRC: Update");
+        const VkExtent3D tiles = sharc.getUpdateExtent();
+        ctx->bindRaytracingPipelineShaders(getSharcUpdatePipelineShaders(ommEnabled, wboitEnabled));
+        ctx->traceRays(tiles.width, tiles.height, tiles.depth);
+      }
+      sharc.dispatchFlushAndResolve(*ctx, rtOutput);
+      {
+        ScopedGpuProfileZone(ctx, "SHaRC: Query");
+        ctx->bindRaytracingPipelineShaders(getSharcQueryPipelineShaders(serEnabled, ommEnabled, pomEnabled, wboitEnabled));
+        ctx->traceRays(rayDims.width, rayDims.height, rayDims.depth);
+      }
+      return;
+    }
 
     // Trace indirect ray
     {
@@ -857,6 +982,53 @@ namespace dxvk {
       }
     }
 
+    setAnyHit(shaders, nrcEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, IntegrateIndirectAnyHitShader, integrate_indirect_nrc_cutout_anyHit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, IntegrateIndirectAnyHitShader, integrate_indirect_cutout_anyHit));
+
+    if (ommEnabled)
+      shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+
+    return shaders;
+  }
+
+  DxvkRaytracingPipelineShaders DxvkPathtracerIntegrateIndirect::getSharcUpdatePipelineShaders(const bool ommEnabled, const bool wboitEnabled) {
+    DxvkRaytracingPipelineShaders shaders;
+    shaders.addGeneralShader(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcUpdateShader, integrate_indirect_sharc_update_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcUpdateShader, integrate_indirect_sharc_update));
+    shaders.debugName = "SHaRC Update RayQuery (RGS)";
+    if (ommEnabled)
+      shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+    return shaders;
+  }
+
+  DxvkRaytracingPipelineShaders DxvkPathtracerIntegrateIndirect::getSharcQueryPipelineShaders(
+    const bool serEnabled, const bool ommEnabled, const bool pomEnabled, const bool wboitEnabled) {
+    DxvkRaytracingPipelineShaders shaders;
+    if (serEnabled) {
+      shaders.addGeneralShader(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcQueryShader, integrate_indirect_sharc_query_ser_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcQueryShader, integrate_indirect_sharc_query_ser));
+    } else {
+      shaders.addGeneralShader(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcQueryShader, integrate_indirect_sharc_query_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectSharcQueryShader, integrate_indirect_sharc_query));
+    }
+    shaders.addGeneralShader(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_MISS_BIT_KHR, IntegrateIndirectMissShader, integrate_indirect_sharc_query_miss_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_MISS_BIT_KHR, IntegrateIndirectMissShader, integrate_indirect_sharc_query_miss));
+    if (pomEnabled) {
+      shaders.addHitGroup(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_pom_closestHit_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_pom_closestHit), nullptr, nullptr);
+    } else {
+      shaders.addHitGroup(wboitEnabled
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_closestHit_wboit)
+      : GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_closestHit), nullptr, nullptr);
+    }
+    setAnyHit(shaders, GET_SHADER_VARIANT(VK_SHADER_STAGE_ANY_HIT_BIT_KHR, IntegrateIndirectAnyHitShader, integrate_indirect_sharc_query_cutout_anyHit));
+    shaders.debugName = "SHaRC Query TraceRay (RGS)";
     if (ommEnabled)
       shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
 

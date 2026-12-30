@@ -25,6 +25,7 @@
 
 #include "dxvk_device.h"
 #include "dxvk_context.h"
+#include "rtx_render/rtx_kenshi_residency.h"
 #include "../d3d11/d3d11_state.h"
 #include "../d3d11/d3d11_spec_constants.h"
 
@@ -234,6 +235,7 @@ namespace dxvk {
     const Rc<DxvkBufferView>& bufferView) {
     ScopedCpuProfileZone();
     m_rc[slot].imageView = imageView;
+    m_rc[slot].storedView = imageView != nullptr && imageView->image()->stored() ? imageView : nullptr;
     m_rc[slot].bufferView = bufferView;
     m_rc[slot].bufferSlice = bufferView != nullptr
       ? bufferView->slice()
@@ -553,6 +555,10 @@ namespace dxvk {
     const VkClearColorValue&        value,
     const VkImageSubresourceRange&  subresources) {
     ScopedCpuProfileZone();
+    if (image->stored()) { // only for new images
+      std::memset(image->store()->systemMemoryPtr(), 0, image->storeSize());
+      return;
+    }
     this->spillRenderPass(false);
 
     VkImageLayout imageLayoutClear = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -617,6 +623,10 @@ namespace dxvk {
     const Rc<DxvkImage>&            image,
     const VkImageSubresourceRange&  subresources) {
     ScopedCpuProfileZone();
+    if (image->stored()) {
+      std::memset(image->store()->systemMemoryPtr(), 0, image->storeSize());
+      return;
+    }
     this->spillRenderPass(false);
 
     VkImageLayout layout = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -775,6 +785,7 @@ namespace dxvk {
     // When overwriting small buffers, we can allocate a new slice in order to
     // avoid suspending the current render pass or inserting barriers. The source
     // buffer must be read-only since otherwise we cannot schedule the copy early.
+    if (dstBuffer->keptInSystemMemory()) dstBuffer->noteWrite(m_device->getCurrentFrameId() + 1);
     bool srcIsReadOnly = DxvkBarrierSet::getAccessTypes(srcBuffer->info().access) == DxvkAccess::Read;
     bool replaceBuffer = srcIsReadOnly && this->tryInvalidateDeviceLocalBuffer(dstBuffer, numBytes);
 
@@ -877,6 +888,9 @@ namespace dxvk {
           VkDeviceSize          rowAlignment,
           VkDeviceSize          sliceAlignment) {
     ScopedCpuProfileZone();
+    if (dstImage->stored()) dstImage->noteWrite();
+    if (dstImage->stored())
+      return this->copyStoredImage(srcBuffer, srcOffset, rowAlignment, sliceAlignment, dstImage, dstSubresource, dstOffset, dstExtent, true);
     this->spillRenderPass(true);
     this->prepareImage(m_execBarriers, dstImage, vk::makeSubresourceRange(dstSubresource));
 
@@ -948,6 +962,21 @@ namespace dxvk {
           VkOffset3D            srcOffset,
           VkExtent3D            extent) {
     ScopedCpuProfileZone();
+    if (dstImage->stored()) dstImage->noteWrite();
+    if (dstImage->stored() || srcImage->stored()) {
+      for (uint32_t i = 0; i < dstSubresource.layerCount; ++i) {
+        const VkImageSubresourceLayers to = { dstSubresource.aspectMask, dstSubresource.mipLevel, dstSubresource.baseArrayLayer + i, 1 };
+        const VkImageSubresourceLayers from = { srcSubresource.aspectMask, srcSubresource.mipLevel, srcSubresource.baseArrayLayer + i, 1 };
+        if (srcImage->stored()) {
+          const auto at = srcImage->storedAt(from.mipLevel, from.baseArrayLayer, srcOffset);
+          this->copyBufferToImage(dstImage, to, dstOffset, extent, srcImage->store(), at.offset, at.rowPitch, 0);
+        } else {
+          const auto at = dstImage->storedAt(to.mipLevel, to.baseArrayLayer, dstOffset);
+          this->copyImageToBuffer(dstImage->store(), at.offset, at.rowPitch, 0, srcImage, from, srcOffset, extent);
+        }
+      }
+      return;
+    }
     this->spillRenderPass(true);
 
     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource))
@@ -1067,6 +1096,8 @@ namespace dxvk {
           VkOffset3D            srcOffset,
           VkExtent3D            srcExtent) {
     ScopedCpuProfileZone();
+    if (srcImage->stored())
+      return this->copyStoredImage(dstBuffer, dstOffset, rowAlignment, sliceAlignment, srcImage, srcSubresource, srcOffset, srcExtent, false);
     this->spillRenderPass(true);
     this->prepareImage(m_execBarriers, srcImage, vk::makeSubresourceRange(srcSubresource));
 
@@ -2370,6 +2401,7 @@ namespace dxvk {
           VkDeviceSize              size,
     const void*                     data) {
     ScopedCpuProfileZone();
+    if (buffer->keptInSystemMemory()) buffer->noteWrite(m_device->getCurrentFrameId() + 1);
     bool replaceBuffer = this->tryInvalidateDeviceLocalBuffer(buffer, size);
     auto bufferSlice = buffer->getSliceHandle(offset, size);
 
@@ -2410,6 +2442,7 @@ namespace dxvk {
           VkDeviceSize    size,
     const void*           data) {
     ScopedCpuProfileZone();
+    if (buffer->keptInSystemMemory()) buffer->noteWrite(m_device->getCurrentFrameId() + 1);
 
     if (size < 65536 && size % 4 == 0) {
       updateBuffer(buffer, offset, size, data);
@@ -2463,6 +2496,7 @@ namespace dxvk {
           VkDeviceSize              pitchPerRow,
           VkDeviceSize              pitchPerLayer) {
     ScopedCpuProfileZone();
+    if (image->stored()) image->noteWrite();
     this->spillRenderPass(true);
 
     // Upload data through a staging buffer. Special care needs to
@@ -2485,6 +2519,11 @@ namespace dxvk {
     util::packImageData(stagingHandle.mapPtr, data,
       elementCount, formatInfo->elementSize,
       pitchPerRow, pitchPerLayer);
+
+    if (image->stored()) {
+      return this->copyStoredImage(stagingSlice.buffer(), stagingSlice.offset(), 0, 0,
+        image, subresources, imageOffset, imageExtent, true);
+    }
 
     // Prepare the image layout. If the given extent covers
     // the entire image, we may discard its previous contents.
@@ -2590,11 +2629,17 @@ namespace dxvk {
     const void* data,
     uint32_t length) {
     ScopedCpuProfileZone();
+    if (buffer->keptInSystemMemory()) buffer->noteWrite(m_device->getCurrentFrameId() + 1);
     auto bufferSlice = buffer->getSliceHandle();
 
     if (length == 0)
     {
       length = bufferSlice.length;
+    }
+
+    if (void* target = buffer->systemMemoryPtr()) {
+      std::memcpy(target, data, length); // only for new buffers
+      return;
     }
 
     auto stagingSlice = m_staging.alloc(CACHE_LINE_SIZE, length);
@@ -2631,7 +2676,17 @@ namespace dxvk {
     VkDeviceSize              pitchPerRow,
     VkDeviceSize              pitchPerLayer) {
     ScopedCpuProfileZone();
+    if (image->stored()) image->noteWrite();
     const DxvkFormatInfo* formatInfo = image->formatInfo();
+    if (image->stored()) {
+      // Only for new images, so nothing reads the buffer yet.
+      const auto at = image->storedAt(subresources.mipLevel, subresources.baseArrayLayer);
+      VkExtent3D blocks = util::computeBlockCount(image->mipLevelExtent(subresources.mipLevel), formatInfo->blockSize);
+      blocks.depth *= subresources.layerCount;
+      util::packImageData(static_cast<char*>(image->store()->systemMemoryPtr()) + at.offset, data,
+        blocks, formatInfo->elementSize, pitchPerRow, pitchPerLayer);
+      return;
+    }
 
     VkOffset3D imageOffset = { 0, 0, 0 };
     VkExtent3D imageExtent = image->mipLevelExtent(subresources.mipLevel);
@@ -3306,6 +3361,82 @@ namespace dxvk {
 
     m_cmd->trackResource<DxvkAccess::Write>(dstImage);
     m_cmd->trackResource<DxvkAccess::Read>(srcImage);
+  }
+
+
+  void DxvkContext::copyRows(
+    const Rc<DxvkBuffer>&       dst,
+          VkDeviceSize          dstOffset,
+          VkDeviceSize          dstRow,
+          VkDeviceSize          dstLayer,
+    const Rc<DxvkBuffer>&       src,
+          VkDeviceSize          srcOffset,
+          VkDeviceSize          srcRow,
+          VkDeviceSize          srcLayer,
+          VkDeviceSize          rowBytes,
+          uint32_t              rows,
+          uint32_t              layers) {
+    if (!rowBytes || !rows || !layers) return;
+    this->spillRenderPass(true);
+    const auto to = dst->getSliceHandle(dstOffset, (layers - 1) * dstLayer + (rows - 1) * dstRow + rowBytes);
+    const auto from = src->getSliceHandle(srcOffset, (layers - 1) * srcLayer + (rows - 1) * srcRow + rowBytes);
+    if (m_execBarriers.isBufferDirty(to, DxvkAccess::Write) || m_execBarriers.isBufferDirty(from, DxvkAccess::Read))
+      m_execBarriers.recordCommands(m_cmd);
+
+    std::vector<VkBufferCopy> regions;
+    for (uint32_t layer = 0; layer < layers; ++layer)
+      for (uint32_t row = 0; row < rows; ++row) {
+        const VkBufferCopy next = { from.offset + layer * srcLayer + row * srcRow, to.offset + layer * dstLayer + row * dstRow, rowBytes };
+        if (!regions.empty() && regions.back().srcOffset + regions.back().size == next.srcOffset
+            && regions.back().dstOffset + regions.back().size == next.dstOffset) regions.back().size += rowBytes;
+        else regions.push_back(next);
+      }
+    m_cmd->cmdCopyBuffer(DxvkCmdBuffer::ExecBuffer, from.handle, to.handle, uint32_t(regions.size()), regions.data());
+
+    m_execBarriers.accessBuffer(from, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, src->info().stages, src->info().access);
+    m_execBarriers.accessBuffer(to, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, dst->info().stages, dst->info().access);
+    m_cmd->trackResource<DxvkAccess::Read>(src);
+    m_cmd->trackResource<DxvkAccess::Write>(dst);
+  }
+
+
+  void DxvkContext::copyStoredImage(
+    const Rc<DxvkBuffer>&       buffer,
+          VkDeviceSize          offset,
+          VkDeviceSize          rowAlignment,
+          VkDeviceSize          sliceAlignment,
+    const Rc<DxvkImage>&        image,
+    const VkImageSubresourceLayers& subresource,
+          VkOffset3D            imageOffset,
+          VkExtent3D            extent,
+          bool                  toImage) {
+    // The buffer's layout follows copyImageBufferData.
+    const auto* format = image->formatInfo();
+    const VkExtent3D blocks = util::computeBlockCount(extent, format->blockSize);
+    const VkDeviceSize rowBytes = VkDeviceSize(blocks.width) * format->elementSize;
+    VkDeviceSize row = rowBytes;
+    if (rowAlignment > format->elementSize) row = rowAlignment >= row ? rowAlignment : align(row, rowAlignment);
+    VkDeviceSize layer = blocks.height * row;
+    if (sliceAlignment) layer = sliceAlignment >= layer ? sliceAlignment : align(layer, sliceAlignment);
+    const auto at = image->storedAt(subresource.mipLevel, subresource.baseArrayLayer, imageOffset);
+    if (toImage) this->copyRows(image->store(), at.offset, at.rowPitch, at.layerPitch, buffer, offset, row, layer, rowBytes, blocks.height, subresource.layerCount);
+    else this->copyRows(buffer, offset, row, layer, image->store(), at.offset, at.rowPitch, at.layerPitch, rowBytes, blocks.height, subresource.layerCount);
+  }
+
+
+  void DxvkContext::replaceStoredImages(const DxvkPipelineLayout* layout) {
+    bool found = false;
+    for (uint32_t i = 0; i < layout->bindingCount(); ++i) {
+      const uint32_t slot = layout->binding(i).slot;
+      auto& bound = m_rc[slot];
+      if (bound.storedView == nullptr) continue;
+      found = true;
+      auto local = kenshi_residency::view(this, bound.storedView);
+      if (local == bound.imageView) continue;
+      bound.imageView = std::move(local);
+      m_rcTracked.clr(slot);
+    }
+    if (found) kenshi_residency::finishCopies(this);
   }
 
 
@@ -5434,6 +5565,9 @@ namespace dxvk {
         return false;
     }
 
+    if (m_flags.test(DxvkContextFlag::CpDirtyResources))
+      this->replaceStoredImages(m_state.cp.pipeline->layout());
+
     if (m_flags.any(
       DxvkContextFlag::CpDirtyResources,
       DxvkContextFlag::CpDirtyDescriptorBinding))
@@ -5460,6 +5594,9 @@ namespace dxvk {
         return false;
     }
 
+    if (m_flags.test(DxvkContextFlag::RpDirtyResources))
+      this->replaceStoredImages(m_state.rp.pipeline->layout());
+
     if (m_flags.any(
       DxvkContextFlag::RpDirtyResources,
       DxvkContextFlag::RpDirtyDescriptorBinding))
@@ -5484,6 +5621,9 @@ namespace dxvk {
       if (unlikely(!this->updateGraphicsPipeline()))
         return false;
     }
+
+    if (m_flags.test(DxvkContextFlag::GpDirtyResources))
+      this->replaceStoredImages(m_state.gp.pipeline->layout());
 
     if (m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
       DxvkGraphicsPipelineFlag::HasTransformFeedback)) {
@@ -5885,6 +6025,11 @@ namespace dxvk {
     }
   }
 
+
+  void DxvkContext::recordPendingBarriers() {
+    this->spillRenderPass(true);
+    m_execBarriers.recordCommands(m_cmd);
+  }
 
   void DxvkContext::emitMemoryBarrier(
     VkDependencyFlags         flags,

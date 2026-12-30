@@ -7,6 +7,7 @@
 #include "../util/util_env.h"
 #include "../util/util_string.h"
 #include "../util/util_kenshi_terrain_profile.h"
+#include "../dxvk/rtx_render/rtx_kenshi_cpu.h"
 
 #include <atomic>
 #include <array>
@@ -30,13 +31,16 @@ namespace dxvk {
     const void* s_rigidFeatureVtable = nullptr;
     const void* s_windFeatureVtable = nullptr;  // V840, found by RTTI next to the rigid one
     const void* const* s_moonControllers = nullptr;
+    bool s_personLayout = false;
     std::atomic<std::uint32_t> s_installState = 0;
 
     thread_local bool t_hwInstances = false;
     thread_local bool t_inCull = false;
     thread_local std::vector<kenshi_culling::PackedAabb> t_boxes;
+    thread_local std::vector<std::uint32_t> t_flags;
+    thread_local kenshi_culling::HillsTest t_hills;
     struct ThreadStats {
-      std::uint64_t calls = 0, outer = 0, inner = 0, nearLanes = 0, farLanes = 0, shadowLanes = 0, fallback = 0;
+      std::uint64_t calls = 0, outer = 0, inner = 0, nearLanes = 0, farLanes = 0, shadowLanes = 0, hiddenLanes = 0, fallback = 0;
     };
     thread_local ThreadStats t_stats;
 
@@ -84,15 +88,45 @@ namespace dxvk {
         s_nativeCull(count, data, frustum, flags, output, camera);
         return;
       }
-      const float radius = kenshi_culling::runtimeRadius.load(std::memory_order_relaxed);
-      const float featureRadius = kenshi_culling::runtimeFeatureRadius.load(std::memory_order_relaxed);
+      // The path-traced picture never shows the game's own shadow map, so nothing is added to it.
+      const bool shadowMap = (flags & kenshi_culling::kShadowMapPass) != 0;
+      const float radius = shadowMap ? 0.0f : kenshi_culling::runtimeRadius.load(std::memory_order_relaxed);
+      const float featureRadius = shadowMap ? 0.0f : kenshi_culling::runtimeFeatureRadius.load(std::memory_order_relaxed);
       const void* moons[2] = {};
-      if (!inner) readMoonEntities(moons);
-      const kenshi_culling::Extension extension = kenshi_culling::loadExtension(s_windFeatureVtable);
+      if (!inner && !shadowMap) readMoonEntities(moons);
+      const auto* eye = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(camera) + 0x564);
+      if (!inner) kenshi_culling::gameCameras.add(eye);
+      kenshi_culling::Extension extension = kenshi_culling::loadExtension(s_windFeatureVtable);
+      extension.persons = !inner && s_personLayout;
+      if (shadowMap) {
+        extension.universalRadius = extension.characterRadius = extension.grassRadius = extension.vegetationRadius = 0.0f;
+        extension.shadow = false;
+      }
+      const auto hidden = inner ? nullptr : std::atomic_load(&kenshi_direct::hidden);
+      if (hidden && hidden->coverage) {
+        extension.hidden = hidden.get();
+        extension.flags = &t_flags;
+        const auto origin = kenshi_culling::readOrigin.load(std::memory_order_relaxed);
+        extension.hideScatter = hidden->scatter && origin && origin(extension.origin);
+      }
+      if (!inner && kenshi_culling::runtimeHills.load(std::memory_order_relaxed)) {
+        const auto ground = std::atomic_load(&kenshi_culling::hills);
+        const auto origin = kenshi_culling::readOrigin.load(std::memory_order_relaxed);
+        float at[3];
+        if (ground && origin && origin(at)) {
+          try {
+            t_hills.begin(ground, eye, at, GetTickCount64());
+            extension.hills = &t_hills;
+            extension.flags = &t_flags;
+          } catch (const std::bad_alloc&) {
+          }
+        }
+      }
       const bool outerRanges = featureRadius > 0.0f || extension.vegetationRadius > 0.0f
         || extension.universalRadius > 0.0f
         || extension.characterRadius > 0.0f || extension.grassRadius > 0.0f;
-      if (radius <= 0.0f && (inner || !outerRanges) && !moons[0] && !moons[1]) {
+      if (radius <= 0.0f && (inner || !outerRanges) && !moons[0] && !moons[1] && !extension.hidden && !extension.hills
+          && !extension.persons) {
         s_nativeCull(count, data, frustum, flags, output, camera);
         return;
       }
@@ -101,8 +135,7 @@ namespace dxvk {
       kenshi_culling::Counts counts;
       bool changed = false;
       try {
-        changed = kenshi_culling::prepare(count, *data,
-          reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(camera) + 0x564),
+        changed = kenshi_culling::prepare(count, *data, eye,
           inner, s_hwCullMethod, copy, t_boxes, counts, radius, s_staticFeatureEntityVtable,
           featureRadius, s_rigidFeatureVtable, moons[0], moons[1], &extension);
       } catch (const std::bad_alloc&) {
@@ -110,6 +143,8 @@ namespace dxvk {
       }
       if (count > kenshi_culling::kMaxSlots)
         ++t_stats.fallback;
+      if (counts.hillLanes) kenshi_cpu::hiddenByHills.fetch_add(counts.hillLanes, std::memory_order_relaxed);
+      if (counts.firstPoses) kenshi_cpu::firstPoses.fetch_add(counts.firstPoses, std::memory_order_relaxed);
       // Original pass planes and all native distance/visibility/caster checks.
       // Nearby selected lanes and the two moons have infinite private half-extents.
       // Sample only moon-containing calls: bounded native acceptance evidence,
@@ -136,11 +171,12 @@ namespace dxvk {
       t_stats.nearLanes += counts.nearLanes;
       t_stats.farLanes += counts.farLanes;
       t_stats.shadowLanes += counts.shadowLanes;
+      t_stats.hiddenLanes += counts.hiddenLanes;
       if (inner) ++t_stats.inner; else ++t_stats.outer;
       if ((++t_stats.calls & 0x7fffull) == 0) {
         KENSHI_DIAGNOSTIC_INFO(str::format("[KenshiCulling V681] thread=", GetCurrentThreadId(),
           " outerCalls=", t_stats.outer, " innerCalls=", t_stats.inner,
-          " nearLanes=", t_stats.nearLanes, " shadowLanes=", t_stats.shadowLanes, " farNativeLanes=", t_stats.farLanes,
+          " nearLanes=", t_stats.nearLanes, " shadowLanes=", t_stats.shadowLanes, " hiddenLanes=", t_stats.hiddenLanes, " farNativeLanes=", t_stats.farLanes,
           " fallback=", t_stats.fallback));
       }
     }
@@ -319,6 +355,21 @@ namespace dxvk {
       if (entityVtable[8] == base + 0xc1080 && entityVtable[9] == base + 0x274c0)
         s_staticFeatureEntityVtable = entityVtable;
     }
+    // The engine's own accessors name every field personOf reads.
+    constexpr std::uint8_t sharingGetter[] = {0x48,0x8b,0x81,0x90,0x02,0x00,0x00,0xc3};
+    constexpr std::uint8_t readyGetter[] = {0x0f,0xb6,0x81,0x08,0x03,0x00,0x00,0xc3};
+    constexpr std::uint8_t skipSetter[] = {0x88,0x91,0xd8,0x02,0x00,0x00,0xc3};
+    constexpr std::uint8_t forcedPose[] = {
+      0x48,0x83,0xec,0x28,0x48,0x83,0xb9,0x88,0x02,0x00,0x00,0x00,0x74,0x18,0x48,0x8b,0x81,0x88,0x02,0x00,0x00,
+      0xff,0x08,0x48,0x83,0xb9,0x00,0x03,0x00,0x00,0x00,0x74,0x05,0xe8,0x2a,0xdb,0x0a,0x00 };
+    constexpr std::uint8_t placeGetter[] = {
+      0x48,0x8b,0x51,0x28,0x0f,0xb6,0x42,0x38,0x48,0xc1,0xe0,0x06,0x48,0x03,0x82,0x80,0x00,0x00,0x00,0xc3 };
+    s_personLayout = s_staticFeatureEntityVtable != nullptr
+      && std::memcmp(base + 0x13ac0, sharingGetter, sizeof(sharingGetter)) == 0
+      && std::memcmp(base + 0x13b10, readyGetter, sizeof(readyGetter)) == 0
+      && std::memcmp(base + 0x13b20, skipSetter, sizeof(skipSetter)) == 0
+      && std::memcmp(base + 0x13ad0, forcedPose, sizeof(forcedPose)) == 0
+      && std::memcmp(base + 0x1d7590, placeGetter, sizeof(placeGetter)) == 0;
     // Forests lives in the executable. Its exact rigid vtable and RTTI distinguish
     // it from WindBatchedGeometry, which shares the same cull virtual method.
     auto* game = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));

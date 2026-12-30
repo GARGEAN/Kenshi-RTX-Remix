@@ -29,6 +29,7 @@
 #include "rtx_context.h"
 #include "rtx_scene_manager.h"
 #include "rtx_instance_manager.h"
+#include "rtx_kenshi_scene.h"
 #include "rtx_camera_manager.h"
 #include "rtx_options.h"
 #include "rtx_materials.h"
@@ -1413,6 +1414,14 @@ namespace dxvk {
             mask |= OBJECT_MASK_PORTAL;
           } else {
             mask |= currentInstance.surface.alphaState.isBlendingDisabled ? OBJECT_MASK_OPAQUE : OBJECT_MASK_ALPHA_BLEND;
+          }
+          // Kenshi has neither a player model nor a view model of its own. Every ray
+          // that carries light meets the first and only what the camera sees meets the
+          // second (instance_definitions.h, primaryRayMaskToObjectMask).
+          if (const void* list = currentInstance.surface.instancesToObject.get()) {
+            const auto seenBy = kenshi_scene::seenBy(list);
+            if (seenBy == kenshi_scene::SeenBy::Light) mask = OBJECT_MASK_PLAYER_MODEL;
+            else if (seenBy == kenshi_scene::SeenBy::Camera) mask = OBJECT_MASK_VIEWMODEL;
           }
         }
       }

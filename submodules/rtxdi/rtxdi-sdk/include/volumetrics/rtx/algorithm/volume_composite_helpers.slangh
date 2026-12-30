@@ -148,9 +148,16 @@ void integrateVolumetricNEE(
   // Per-ray state: the nonlinear Kenshi response must accumulate per volume,
   // rather than restart at every march step or curve the sum of overlaps.
   float kenshiFogThickness[KENSHI_FOG_MAX_VOLUMES];
+  uint kenshiFogVolumes = 0u;
+  uint kenshiFogVolumesMarched = 0u;
   if (cb.kenshiPhysicalFogVolumes != 0u)
+  {
     for (uint vi = 0; vi < cb.kenshiFogVolumeCount; ++vi)
       kenshiFogThickness[vi] = 0.0f;
+    kenshiFogVolumes = kenshiFogVolumesOnRay(startPosition, viewDir,
+      max(primaryMiss ? cb.kenshiFogFarClip : hitDistance, volumetricMaxPathDistance), volumetricMaxPathDistance,
+      kenshiFogVolumesMarched);
+  }
 #endif
 
   // Perform the integration
@@ -224,7 +231,7 @@ void integrateVolumetricNEE(
     {
       float localExtinction;
       float3 localScattering, unlitSource;
-      sampleKenshiFogMedium(
+      sampleKenshiFogMedium(kenshiFogVolumesMarched,
         translatedWorldToWorld(camera, previousTranslatedWorldPosition),
         translatedWorldToWorld(camera, currentTranslatedWorldPosition),
         length(previousTranslatedWorldPosition - startPositionTranslated), volumeArgs.froxelMaxDistance,
@@ -261,7 +268,7 @@ void integrateVolumetricNEE(
   {
     const float fogDistance = primaryMiss ? cb.kenshiFogFarClip : hitDistance;
     if (fogDistance > volumeArgs.froxelMaxDistance)
-      integrateKenshiFogUnlitTail(startPosition + viewDir * volumeArgs.froxelMaxDistance,
+      integrateKenshiFogUnlitTail(kenshiFogVolumes, startPosition + viewDir * volumeArgs.froxelMaxDistance,
         startPosition + viewDir * fogDistance, kenshiFogThickness,
         preintegratedRadiance, accumulatedTransmittance, kenshiTransmittance);
   }

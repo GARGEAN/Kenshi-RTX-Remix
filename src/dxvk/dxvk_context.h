@@ -1181,6 +1181,9 @@ namespace dxvk {
 		m_cmd->vkCmdWriteAccelerationStructuresPropertiesKHR(accelerationStructureCount, pAccelerationStructures, queryType, queryPool, firstQuery);
 	}
 
+	// For copies whose readers use no tracked binding.
+	void recordPendingBarriers();
+
 	void emitMemoryBarrier(
 		VkDependencyFlags         flags,
 		VkPipelineStageFlags      srcStages,
@@ -1328,6 +1331,31 @@ namespace dxvk {
       const Rc<DxvkImage>&        srcImage,
       const VkImageBlit&          region,
             VkFilter              filter);
+
+    // For images whose contents live in a buffer (DxvkImage::stored).
+    void copyRows(
+      const Rc<DxvkBuffer>&       dst,
+            VkDeviceSize          dstOffset,
+            VkDeviceSize          dstRow,
+            VkDeviceSize          dstLayer,
+      const Rc<DxvkBuffer>&       src,
+            VkDeviceSize          srcOffset,
+            VkDeviceSize          srcRow,
+            VkDeviceSize          srcLayer,
+            VkDeviceSize          rowBytes,
+            uint32_t              rows,
+            uint32_t              layers);
+    void copyStoredImage(
+      const Rc<DxvkBuffer>&       buffer,
+            VkDeviceSize          offset,
+            VkDeviceSize          rowAlignment,
+            VkDeviceSize          sliceAlignment,
+      const Rc<DxvkImage>&        image,
+      const VkImageSubresourceLayers& subresource,
+            VkOffset3D            imageOffset,
+            VkExtent3D            extent,
+            bool                  toImage);
+    void replaceStoredImages(const DxvkPipelineLayout* layout);
 
     template<bool ToImage>
     void copyImageBufferData(

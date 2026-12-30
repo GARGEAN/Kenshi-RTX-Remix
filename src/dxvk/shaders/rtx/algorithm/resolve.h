@@ -68,6 +68,8 @@ interface IBasePayloadState
 {
   property float3 origin { get; set; }
   property float coneRadius { get; set; }
+  // How fast the cone of the segment in flight widens; see cutout_traversal.slangh.
+  property float cutoutSpreadAngle { get; }
   property float segmentHitDistance { get; set; }
   property uint8_t rayMask { get; set; }
   property PortalSpace2BitsType portalSpace{ get; set; }

@@ -55,7 +55,13 @@
 #include "rtx_render/rtx_options.h"
 #include "rtx_render/rtx_kenshi_terrain_options.h"
 #include "rtx_render/rtx_kenshi_options.h"
+#include "rtx_render/rtx_kenshi_cpu.h"
+#include "rtx_render/rtx_kenshi_residency.h"
+#include "rtx_render/rtx_sharc.h"
+#include "rtx_render/rtx_kenshi_scene.h"
+#include "kenshi_view_distance.h"
 #include "rtx_render/rtx_kenshi_light_profiles.h"
+#include "rtx_render/rtx_kenshi_light_list.h"
 #include "rtx_render/rtx_light_manager.h"
 #include "rtx_render/rtx_terrain_baker.h"
 #include "rtx_render/rtx_neural_radiance_cache.h"
@@ -365,7 +371,10 @@ namespace dxvk {
           "RTX Neural Radiance Cache (NRC). NRC is an AI based world space radiance cache. It is live trained by the path tracer\n"
           "and allows paths to terminate early by looking up the cached value and saving performance.\n"
           "NRC supports infinite bounces and often provides results closer to that of reference than ReSTIR GI\n"
-          "while increasing performance in scenarios where ray paths have 2 or more bounces on average."}
+          "while increasing performance in scenarios where ray paths have 2 or more bounces on average."},
+        {IntegrateIndirectMode::Sharc, "SHaRC",
+          "SHaRC (Spatially Hashed Radiance Cache). Reflected light is kept in a grid of world space cells, so most paths\n"
+          "end after one bounce while still carrying light from many. Replaces ReSTIR GI."}
     } }
   };
 
@@ -602,6 +611,9 @@ namespace dxvk {
     pool_info.poolSizeCount = std::size(pool_sizes);
     pool_info.pPoolSizes = pool_sizes;
 
+    if (!RtxSharc::checkIsSupported(device)) {
+      integrateIndirectModeCombo.removeComboEntry(IntegrateIndirectMode::Sharc);
+    }
     if (!NeuralRadianceCache::checkIsSupported(device)) {
       // Remove unsupported option
       integrateIndirectModeCombo.removeComboEntry(IntegrateIndirectMode::NeuralRadianceCache);
@@ -1777,6 +1789,8 @@ namespace dxvk {
           resourceAliasingQueryText += "NRC)";
         } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
           resourceAliasingQueryText += "ReSTIR-GI)";
+        } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::Sharc) {
+          resourceAliasingQueryText += "SHaRC)";
         } else {
           resourceAliasingQueryText += "ImportanceSampled)";
         }
@@ -2418,6 +2432,12 @@ namespace dxvk {
         }
       }
 
+      if (texImgui.texID == VK_NULL_HANDLE && texImgui.imageView->image()->stored()) {
+        const auto local = kenshi_residency::shown(texImgui.imageView);
+        if (local == nullptr) continue; // there in a moment
+        texImgui.imageView = local;
+      }
+
       if (texHash == textureInPopup || texHash == g_jumpto.load()) {
         const auto blueColor = ImGui::GetStyleColorVec4(ImGuiCol_Button);
         const auto nvidiaColor = ImVec4(0.462745f, 0.725490f, 0.f, 1.f);
@@ -2902,6 +2922,139 @@ namespace dxvk {
 #endif
         ImGui::Indent();
 
+        if (RemixGui::CollapsingHeader("Direct Rendering##Kenshi", collapsingHeaderFlags)) {
+          ImGui::Indent();
+          const bool direct = KenshiOptions::kenshiDirectScene();
+          const auto counts = kenshi_scene::published.load();
+          using kenshi_scene::Status;
+          const Status status = direct ? counts.status : Status::Off;
+          if (status == Status::Ready) {
+            ImGui::Text("Plants %u  Rocks %u  Terrain features %u  Grass patches %u  Building parts %u",
+              counts.vegetation, counts.rocks, counts.features, counts.grass, counts.buildings);
+            if (counts.missing) ImGui::Text("%u object types could not be loaded.", counts.missing);
+          } else {
+            ImGui::TextDisabled("%s",
+                kenshi_direct::unknownGame.load(std::memory_order_relaxed) ? "The game's own draws are captured."
+              : status == Status::Off ? (direct ? "Starts when the game shows its world." : "Off, see Tools. The game's own draws are captured.")
+              : status == Status::Loading ? "Reading game files. The game's own draws are used until ready."
+              : status == Status::Failed ? "The game files could not be read. The game's own draws are used."
+              : "Preparing this area. The game's own draws are used until ready.");
+          }
+          RemixGui::Checkbox("Stop the Game's Own Drawing", &KenshiOptions::kenshiDirectHideNativeObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "While the direct scene is on, let the game skip the plants, rocks, landmarks and grass\n"
+            "it replaces, instead of drawing them unseen. Saves CPU time. Works in memory only:\n"
+            "game files, saves and mods are not touched, and switching it off takes effect at once.\n"
+            "Buildings are still drawn by the game, which is how their state is followed.");
+          ImGui::Separator();
+          kenshi_menu::showViewDistance();
+          RemixGui::DragFloat("Ground Shape Distance", &KenshiOptions::kenshiGroundShapeDistanceObject(), 0.02f, 1.0f, 4.0f, "%.1f x", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "How far the ground keeps its detailed shape. 1 is what the game's terrain settings ask for.\n"
+            "Higher values keep hills and ridges from getting simpler as early. 2 takes about 0.5 GB\n"
+            "more video memory than 1, 4 takes over 1.5 GB. The view distance Low always uses 1.");
+          RemixGui::DragFloat("Ground Detail Distance", &KenshiOptions::kenshiGroundDetailDistanceObject(), 0.02f, 1.0f, 10.0f, "%.1f x", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "How far the ground keeps its detailed textures. 1 is the game's own distance: it fades to one\n"
+            "colour, for most of the map between about 3500 and 15000. Higher values cost next to nothing,\n"
+            "but the textures' repetition becomes visible far away. Also applies to the game's own ground.");
+          RemixGui::DragFloat("Captured Grass Limit", &KenshiOptions::kenshiGrassRangeObject(), 25.0f, 0.0f, 20000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Hide the game's own grass beyond this distance. 0 keeps its full range. Only matters while\n"
+            "grass is captured: with Direct Scene off, or a custom grass distance of 0.");
+          RemixGui::DragInt("Maximum Objects", &KenshiOptions::kenshiDirectMaxObjectsObject(), 500.0f, 1000, 400000, "%d", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover("When a dense area needs more, the smallest are left out, first those of which there are very many.\n"
+            "What the game itself would show always stays.");
+          RemixGui::DragFloat("Smallest Object out of View (pixels)", &KenshiOptions::kenshiDirectOffscreenPixelsObject(), 0.5f, 0.0f, 200.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Objects out of view that would cover fewer output pixels are left out, unless their shadow\n"
+            "could reach the view. They only make rays slower there. 0 keeps them all.");
+          RemixGui::DragFloat("Keep Everything Within", &KenshiOptions::kenshiDirectKeepDistanceObject(), 50.0f, 0.0f, 50000.0f, "%.0f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Nothing is left out up to this distance from the camera, in view or not, so that reflections\n"
+            "and shadows nearby are complete.");
+          RemixGui::Checkbox("Turning Windmills", &KenshiOptions::kenshiDirectTurningObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Windmills and fans of the direct scene turn as the game's own do, with the wind where the camera is.\n"
+            "Ones that look too small for it to be seen stand still.");
+          RemixGui::Checkbox("Closed Rooms", &KenshiOptions::kenshiClosedRoomsObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "When you look into a building, the game hides the floors above, and with them the ceiling.\n"
+            "On keeps sun and sky out of the room all the same, except through doors, windows and holes.\n"
+            "Beams, logs and the like of hidden floors do not count, they would cast shadows in the room.\n"
+            "Off lights it as if the building ended there.");
+          ImGui::Separator();
+          RemixGui::Checkbox("Coarser Leaves for Soft Light", &KenshiOptions::kenshiCoarseLeafLightObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Soft bounce light and the light in fog see the outlines of leaves a little coarser. What you\n"
+            "see directly, direct shadows and sharp reflections keep the exact outline.");
+          ImGui::Separator();
+          RemixGui::Checkbox("Keep Game Data in System Memory", &KenshiOptions::kenshiGameDataInSystemMemoryObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Frees video memory by using more RAM. Works best with more than 16 GB of RAM.\n"
+            "Save Settings and restart after changing it.");
+          if (RemixGui::CollapsingHeader("Tools##KenshiDirect", collapsingHeaderClosedFlags)) {
+            ImGui::Indent();
+            RemixGui::Checkbox("Direct Scene", &KenshiOptions::kenshiDirectSceneObject());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Draw the ground, plants, rocks, landmarks, grass and buildings from the installed game and mod\n"
+              "files. Off captures the game's own draws instead, to compare when something looks wrong.\n"
+              "On again at the next start.");
+            if (status == Status::Ready) {
+              ImGui::Text("Discarded game draws: landscape %u  ground %u  buildings %u  distant towns %u",
+                counts.dropped, counts.groundDropped, counts.matched, counts.standIns);
+              ImGui::Text("Batches %u  Ground tiles %u  Too small %u (limit %.1f px)  Removed parts %u (%u keep light out)",
+                counts.batches, counts.ground, counts.tooSmall, counts.pixels, counts.hidden, counts.unseen);
+              ImGui::Text("Buildings with hidden floors %u (%u only told from draws)  Building draws of unknown shape %u  Not in the save %u  Drawn one by one %u",
+                counts.opened, counts.guessed, counts.unsure, counts.live, counts.alone);
+              ImGui::Text("Plants and rocks in the ray tracing scene: %u of %u  (areas behind hills %u)", counts.listed, counts.vegetation + counts.rocks, counts.hiddenAreas);
+              if (counts.cut) ImGui::Text("Very many of %u kinds: limit up to %.1f px for those", counts.cut, counts.most);
+              ImGui::Text("Opacity micromaps %u of %u cutout batches", counts.bound, counts.cutouts);
+            }
+            if (kenshi_cpu::shortPathWrong.load(std::memory_order_relaxed))
+              ImGui::TextWrapped("The short way of preparing characters gave a different result and is off until the next start.");
+            RemixGui::Checkbox("Identify Object at Screen Centre", &KenshiOptions::kenshiDirectIdentifyObject());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Names the direct scene object in the middle of the screen, how far away it is and up to\n"
+              "which distance the game itself shows it. For checking placement. Costs some CPU time.");
+            if (KenshiOptions::kenshiDirectIdentify() && status == Status::Ready) {
+              std::lock_guard<std::mutex> lock(kenshi_scene::identifiedMutex);
+              ImGui::TextWrapped("%s", kenshi_scene::identified.c_str());
+            }
+            {
+              std::lock_guard<std::mutex> lock(kenshi_scene::gpuMutex);
+              if (!kenshi_scene::gpuProgress.empty()) ImGui::TextWrapped("%s", kenshi_scene::gpuProgress.c_str());
+              else if (ImGui::Button("Measure GPU Cost")) KenshiOptions::kenshiMeasureGpuObject().setDeferred(true);
+              RemixGui::SetTooltipToLastWidgetOnHover(
+                "Measures what the CPU is busy with, then how long the GPU spends on each part of a frame, with your settings and with a few of\n"
+                "them changed for some seconds each. Also names objects whose broken shape slows down all rays.\n"
+                "Keep the camera still until it is done. Your settings come\n"
+                "back by themselves. The result appears here and in the game folder, in a file\n"
+                "kenshi-gpu-breakdown-<date>-<time>.txt for each measurement.");
+              const auto& report = kenshi_scene::gpuReport;
+              for (const auto& l : report.objects) {
+                if (l.rfind("Widest", 0) == 0) break; // these are in the file
+                ImGui::TextWrapped("%s", l.c_str());
+              }
+              if (!report.rows.empty() && ImGui::BeginTable("GPU cost##Kenshi", int(report.columns.size()) + 1, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit)) {
+                ImGui::TableSetupColumn("ms per frame");
+                for (const auto& c : report.columns) ImGui::TableSetupColumn(c.c_str());
+                ImGui::TableHeadersRow();
+                for (const auto& row : report.rows) {
+                  if (row.depth > 3) continue;
+                  ImGui::TableNextRow();
+                  ImGui::TableNextColumn();
+                  ImGui::Text("%*s%s", row.depth * 2, "", row.name.c_str());
+                  for (float ms : row.ms) { ImGui::TableNextColumn(); ImGui::Text("%.2f", ms); }
+                }
+                ImGui::EndTable();
+              }
+            }
+            ImGui::Unindent();
+          }
+          ImGui::Unindent();
+        }
+
         if (RemixGui::CollapsingHeader("Sun##Kenshi", collapsingHeaderFlags)) {
           ImGui::Indent();
           RemixGui::Checkbox("Game-Driven Sun", &RtxOptions::kenshiSunDriveObject());
@@ -2982,6 +3135,40 @@ namespace dxvk {
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Create Remix lights from Kenshi's campfires, lamps and ceiling spotlights.\n"
             "Off falls back to no local lights at all.");
+          RemixGui::Checkbox("Use Kenshi's Light List", &KenshiOptions::kenshiLightListObject());
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "Take lights from the game's own list of all its lights, not from the ones it\n"
+            "draws. Lights off screen stay, lights that go out are gone at once.\n"
+            "Only reads the game's memory. Off: the lights the game draws.");
+          {
+            namespace list = kenshi_light_list;
+            const auto value = [](const std::atomic<uint32_t>& v) { return v.load(std::memory_order_relaxed); };
+            ImGui::Indent();
+            switch (value(list::state)) {
+            case list::Active:
+              ImGui::Text("%u lights loaded, %u on (%u only by day options), %u used",
+                          value(list::listed), value(list::lit), value(list::byDay), value(list::sent));
+              ImGui::Text("Check: the game draws %u, %u of them on the list", value(list::compared), value(list::matched));
+              break;
+            case list::Off: ImGui::TextUnformatted("Off: using the lights the game draws"); break;
+            case list::UnknownGame: ImGui::TextUnformatted("Unknown game version: using the lights the game draws"); break;
+            case list::ReadFailed: ImGui::TextUnformatted("The list could not be read: using the lights the game draws"); break;
+            case list::Disagrees:
+              ImGui::Text("The game drew %u lights, only %u on its list: using the lights the game draws",
+                          value(list::compared), value(list::matched));
+              break;
+            default: ImGui::TextUnformatted("Waiting for the game to draw its world"); break;
+            }
+            RemixGui::Checkbox("Fires Stay Lit by Day", &KenshiOptions::kenshiLightFiresByDayObject());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Campfires, cooking fires and torches keep their light by day. The game\n"
+              "turns it off from sunrise to sunset. Nothing in the game changes.");
+            RemixGui::Checkbox("Carried Lanterns Stay Lit by Day", &KenshiOptions::kenshiLightLampsByDayObject());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Lanterns on characters and pack animals keep their light by day. The game\n"
+              "turns it off from sunrise to sunset. Nothing in the game changes.");
+            ImGui::Unindent();
+          }
           RemixGui::DragFloat("Local Light Brightness", &KenshiOptions::kenshiLightIntensityScaleObject(),
                               0.05f, 0.0f, FLT_MAX, "%.2f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
@@ -3148,20 +3335,6 @@ namespace dxvk {
             "Creatures are excluded for now - their maps use a different encoding.\n"
             "Turn off if the maps look worse than flat shading; they were authored in\n"
             "2013 for a much flatter raster ambient.");
-          RemixGui::Checkbox("Invert Normal Green",
-                             &KenshiOptions::kenshiNormalInvertGreenObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Diagnostic. Inverts the normal map's green channel on EVERY material.\n"
-            "\n"
-            "Kenshi's own shaders disagree: skin.hlsl and creature.hlsl flip green,\n"
-            "objects.hlsl and character.hlsl do not. The bridge already follows each\n"
-            "family's own rule. This is for the one thing that rule cannot settle -\n"
-            "whether Remix's UV-derived bitangent runs the same way as the binormal\n"
-            "Kenshi's exporter wrote.\n"
-            "\n"
-            "Turn on only if EVERYTHING reads inverted - bumps as dents, rivets as\n"
-            "holes, relief lit from below. If just armour and animals look wrong,\n"
-            "this is the wrong control.");
           RemixGui::DragFloat("Wetness", &KenshiOptions::kenshiWetnessObject(),
                               0.02f, 0.0f, 4.0f, "%.2f");
           RemixGui::SetTooltipToLastWidgetOnHover(
@@ -3237,7 +3410,14 @@ namespace dxvk {
             "1/multiplier the glossiest texels clip together.\n"
             "\n"
             "Terrain has its own control and is not affected by this.");
-          RemixGui::Checkbox("Particle Billboards", &KenshiOptions::kenshiParticleCategoryObject());
+          RemixGui::DragFloat("Dust Definition", &KenshiOptions::kenshiDustDefinitionObject(), 0.01f, 0.0f, 4.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "How much shape puffs of dust and smoke have. 0 is the game's own low\n"
+            "contrast. Higher values give them denser, brighter cores and thinner rims.");
+          RemixGui::DragFloat("Dust Minimum Brightness", &KenshiOptions::kenshiDustMinimumBrightnessObject(), 0.01f, 0.0f, 10.0f, "%.2f", sliderFlags);
+          RemixGui::SetTooltipToLastWidgetOnHover(
+            "How bright dust and smoke stay without any light on them, at night for\n"
+            "example. 1 is about what the game itself does, 0 lets them turn black.");
           RemixGui::DragFloat("Particle Brightness", &KenshiOptions::kenshiParticleLightIntensityObject(),
                               0.05f, 0.0f, FLT_MAX, "%.2f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
@@ -3262,62 +3442,17 @@ namespace dxvk {
           ImGui::Text("Current auto-exposure: %.1f (neutral at %.0f)",
                       kenshi_exposure::autoExposure.load(std::memory_order_relaxed),
                       kenshi_exposure::kRainReferenceExposure);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Send Kenshi's dust, haze and effect billboards down Remix's unordered\n"
-            "transparency path instead of committing them as solid surfaces.\n"
-            "Off, only ADDITIVE billboards get there (via their blend mode) while\n"
-            "alpha-blended ones - including the world-spanning haze - resolve as\n"
-            "opaque hits and blacken where they stack, with hard quad edges.\n"
-            "Matched on the particle pixel shaders, so foliage and tree cards are\n"
-            "unaffected. Also restores particle soft-blending against geometry.");
-          RemixGui::Checkbox("Honour Game Cull Mode", &KenshiOptions::honourGameCullModeObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Carry the game's own cull mode into ray tracing instead of forcing every\n"
-            "captured draw two-sided. This is what makes Kenshi's one-sided interior\n"
-            "shells see-through from outside while still blocking light.\n"
-            "Off restores the old blanket two-sided behaviour.");
 
-          // The heat haze reads a deferred G-buffer target the path-traced world never writes, so without this
-          // it runs at full strength on every pixel.
-          RemixGui::Checkbox("Heat Haze Depth", &KenshiOptions::kenshiHeatHazeDepthObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Give Kenshi's heat-haze post process the scene depth its distance falloff\n"
-            "is built on. The effect scales its distortion by the deferred G-buffer\n"
-            "target holding distance/farClip, and under path tracing the draws that\n"
-            "fill it never reach the raster pipeline - so it keeps its clear value\n"
-            "of 0, which the shader reads as sky and answers with FULL distortion\n"
-            "everywhere, near geometry included.\n"
-            "On, Remix writes its own primary hit distance there in the game's own\n"
-            "encoding. Off restores the flat, distance-blind haze.");
+          // The heat haze reads a deferred G-buffer target the path-traced world
+          // never writes, so without this it runs at full strength on every
+          // pixel.
           RemixGui::DragFloat("Heat Haze Distance", &KenshiOptions::kenshiHeatHazeDistanceScaleObject(),
                               0.05f, 0.05f, 16.0f, "%.2f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Scales the distance at which the heat haze reaches full strength.\n"
             "1.0 reproduces the game's own ramp exactly - saturation at farClip/6,\n"
             "matching raster. Higher pushes full strength further away, so near and\n"
-            "mid-range objects shimmer less; lower brings it closer.\n"
-            "Needs Heat Haze Depth on.");
-
-          // Buildings and props under construction, and the green/red placement ghost.
-          RemixGui::Checkbox("Construction Scaffold", &KenshiOptions::kenshiConstructionObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Reproduce the under-construction look: the building is cut away above the\n"
-            "build line and only the scaffold lattice stands there, filling upward as\n"
-            "the work progresses.\n"
-            "The game's own discard uses a literal threshold ANDed with a height test,\n"
-            "which the generic cutout recovery cannot read - so without this an\n"
-            "unfinished building renders complete and solid.\n"
-            "Off renders every building as finished.");
-
-          RemixGui::Checkbox("Placement Ghost Colour", &KenshiOptions::kenshiConstantColourObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Let an untextured draw take its albedo from its pixel shader's colour\n"
-            "constant instead of opaque white. This is what makes the building\n"
-            "placement preview read GREEN where a plot is legal and RED where it is\n"
-            "not - the colour is a uniform, with no texture and no vertex colours\n"
-            "anywhere in the draw, so it defaulted to white.\n"
-            "Only fires on shaders that declare no texture resources at all.\n"
-            "Off restores the opaque-white default.");
+            "mid-range objects shimmer less; lower brings it closer.");
           ImGui::Unindent();
         }
 
@@ -3440,45 +3575,6 @@ namespace dxvk {
             "drops their phases collapse to one and every ring in view pulses together.\n"
             "\n"
             "Fades over the last quarter of the range, so no ring edge is visible.");
-          RemixGui::Checkbox("Flat Water Normal", &KenshiOptions::kenshiWaterFlatNormalObject());
-          RemixGui::Checkbox("Near-Water Patches", &KenshiOptions::kenshiWaterNearPatchesObject());
-          RemixGui::Checkbox("Clipmap Water Mesh", &KenshiOptions::kenshiWaterClipmapObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Trace a generated clipmap in place of Kenshi's whole-map water grid.\n"
-            "\n"
-            "Remix packs ray-hit barycentrics into two 16-bit unorms, so every hit position\n"
-            "quantizes at triangle-edge/65535. The game's water grid has 5250-unit quads,\n"
-            "which puts that step near 0.1 units - the world-locked lattice that shadow and\n"
-            "reflection ray origins inherit, and why water pixelates where terrain does not.\n"
-            "\n"
-            "The clipmap is 128-unit quads at the centre, doubling outward in six levels to\n"
-            "the same reach: about 156k triangles, built once, following the camera on a\n"
-            "4096-unit snap so its BLAS is never rebuilt.\n"
-            "\n"
-            "No effect while Near-Water Patches is on.\n");
-
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Trace the per-zone near-water patches instead of the whole-map water grid.\n"
-            "\n"
-            "The grid is one 525000-unit mesh. Its vertex coordinates reach 262500, and the\n"
-            "interpolated hit position carries about 0.03 units of absolute error because of\n"
-            "it - a world-locked lattice that every shadow and reflection ray inherits through\n"
-            "its origin, visible on a mirror-flat surface at grazing angles. The near patches\n"
-            "are small local meshes and do not have that error.\n"
-            "\n"
-            "They are ALPHA BLENDED, so they take Remix's unordered transparency path and will\n"
-            "differ from the grid in ways that have nothing to do with the lattice.\n");
-
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Shade water from its flat triangle normal instead of the normal stream in its\n"
-            "vertex buffer.\n"
-            "\n"
-            "The water vertex shader declares a NORMAL input and never reads it - every normal\n"
-            "the surface really uses is built in the pixel shader from the ripple maps - so the\n"
-            "contents of that stream are unconstrained. Taken as a shading normal it makes a\n"
-            "flat plane shade grainy and rough whatever roughness is set.\n"
-            "\n"
-            "Only matters while rtx.useInputAssemblerNormals is on.");
           ImGui::Unindent();
         }
 
@@ -3506,60 +3602,22 @@ namespace dxvk {
             "It needs the shell-accurate cull volume. Against the old bounding box\n"
             "it shaved slivers off the walls themselves, showing up as cracks along\n"
             "the terrain/building seams - if those ever come back, turn this off.");
-          RemixGui::Checkbox("DIAGNOSTIC: Cull All Eligible",
-                             &KenshiOptions::kenshiInteriorClipDebugAllObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Diagnostic, not a feature. Culls EVERY surface that samples Kenshi's\n"
-            "interior mask - all terrain and grass - whenever an interior is active,\n"
-            "ignoring the cull volumes completely.\n"
-            "It exists to tell two failures apart: if this makes terrain vanish but\n"
-            "normal culling does not, the plumbing is fine and the volume is in the\n"
-            "wrong place.");
-          RemixGui::DragFloat("Cull Volume Bias", &KenshiOptions::kenshiInteriorClipBiasObject(),
-                              0.5f, -100.0f, 100.0f, "%.1f");
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Grow (+) or shrink (-) the cull volume, in Kenshi object units.\n"
-            "Since V650 the volume is the game's own mask shell, triangle-exact, so\n"
-            "this only inflates the broad-phase box the shell is searched through:\n"
-            "it can widen the search and never the cut.\n"
-            "Kenshi interiors are see-through from outside, so over-culling shows up\n"
-            "as a hole in the ground when you look at the building - if you see one,\n"
-            "come back down toward 0 or below.");
           ImGui::Unindent();
         }
 
         if (RemixGui::CollapsingHeader("Anti-Culling##Kenshi", collapsingHeaderFlags)) {
           ImGui::Indent();
+          ImGui::TextWrapped("The game leaves out what is out of view. These keep it for shadows, light and reflections.");
           RemixGui::Checkbox("Buildings and Props Anti-Culling", &KenshiOptions::kenshiInstanceAntiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
-            "Keep nearby off-screen buildings and props available for shadows and lighting.\n"
-            "Changes live. Off restores normal culling for a performance comparison.\n"
-            "Static landscape decorations use Terrain Features.\n"
-            "Ground tiles use the separate Terrain Anti-Culling controls.");
-          RemixGui::DragFloat("Off-Screen Radius", &KenshiOptions::kenshiInstanceAntiCullingRadiusObject(),
+            "Keep buildings, furniture, crates and birds around the camera when they are out of view.\n"
+            "Changes live.");
+          RemixGui::DragFloat("Buildings and Props Radius", &KenshiOptions::kenshiInstanceAntiCullingRadiusObject(),
                               50.0f, 100.0f, 10000.0f, "%.0f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Game units from the camera to the nearest point of each object's bounding box.\n"
-            "Changes live. Beyond this radius, off-screen objects may disappear; visible\n"
-            "distant objects remain eligible. Larger values retain more geometry and cost more performance.");
-          RemixGui::Checkbox("Terrain Features Anti-Culling", &KenshiOptions::kenshiTerrainFeatureAntiCullingObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Keep nearby off-screen rocks, cliffs, landmark formations, static debris\n"
-            "and rigid scenery batches available for shadows and lighting.\n"
-            "Changes live. Off restores native culling. Wind-animated batches are excluded.");
-          RemixGui::DragFloat("Terrain Features Off-Screen Radius", &KenshiOptions::kenshiTerrainFeatureAntiCullingRadiusObject(),
-                              50.0f, 100.0f, 10000.0f, "%.0f", sliderFlags);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Game units from the camera to the nearest point of each feature's bounding box.\n"
-            "Independent of buildings and ground tiles. Changes live.\n"
-            "Larger values retain more geometry and can noticeably increase CPU, GPU and memory cost.");
-          // V841: forest pages on their own range.
-          RemixGui::DragFloat("Vegetation Radius", &KenshiOptions::kenshiVegetationAntiCullingRadiusObject(),
-                              50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Forest pages: batched trees and bushes, static or wind-animated.\n"
-            "Separate from rocks and cliffs. 0 leaves them to native culling.");
-          // V840: universal, character and grass ranges, and the sun-shadow check.
+            "At most 1500 while Direct Scene draws the buildings itself. Larger values cost\n"
+            "more performance.");
           RemixGui::Checkbox("Universal Anti-Culling", &KenshiOptions::kenshiUniversalAntiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Keep every other nearby off-screen object for shadows and lighting:\n"
@@ -3575,10 +3633,10 @@ namespace dxvk {
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Bodies, heads, clothing, armour and weapons. Skinned characters are expensive.\n"
             "0 leaves characters to native culling.");
-          RemixGui::DragFloat("Grass Radius", &KenshiOptions::kenshiGrassAntiCullingRadiusObject(),
-                              50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+          RemixGui::Checkbox("Skip Characters Behind Hills", &KenshiOptions::kenshiHideBehindHillsObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
-            "Grass pages. 0 leaves grass to native culling.");
+            "Leave out characters that hills hide completely from the camera. The game draws them all.\n"
+            "Only the ground counts as cover, never within 1000 units. Changes live.");
           RemixGui::Checkbox("Shadow Anti-Culling", &KenshiOptions::kenshiShadowAntiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Beyond each range, also keep off-screen objects whose sun shadow can fall on screen.\n"
@@ -3593,99 +3651,45 @@ namespace dxvk {
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Shadow-check an object only up to this many times its own height.\n"
             "Tall cliffs, ridges and buildings reach far; small objects and flat ground do not.\n"
-            "Characters, grass, furniture, interiors, lamps and items are never shadow-checked. 0 = no limit.");
-          RemixGui::Checkbox("Light Anti-Culling", &KenshiOptions::kenshiLightAntiCullingObject());
+            "Characters, grass, interiors and items are never shadow-checked, furniture, lamps and\n"
+            "doors only when they are large, such as gates and windmills. 0 = no limit.");
+          if (RemixGui::CollapsingHeader("Without Direct Scene##KenshiAntiCulling", collapsingHeaderClosedFlags)) {
+            ImGui::Indent();
+            ImGui::TextWrapped("These do little or nothing while Direct Scene is on and its ranges are above 0.");
+            RemixGui::Checkbox("Terrain Features Anti-Culling", &KenshiOptions::kenshiTerrainFeatureAntiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
-            "Keep local lights the game culls off-screen while their light still reaches the screen.\n"
-            "Lights the game switches off are still removed. Lamp-sized, unmoved lights only;\n"
-            "lightning and moving spotlights keep their normal lifetime. Changes live.");
+              "Keep nearby off-screen rocks, cliffs, landmark formations, static debris\n"
+              "and rigid scenery batches available for shadows and lighting.\n"
+              "Changes live. Off restores native culling. Wind-animated batches are excluded.");
+            RemixGui::DragFloat("Terrain Features Radius", &KenshiOptions::kenshiTerrainFeatureAntiCullingRadiusObject(),
+                                50.0f, 100.0f, 10000.0f, "%.0f", sliderFlags);
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Game units from the camera to the nearest point of each feature's bounding box.\n"
+              "Larger values retain more geometry and can noticeably increase CPU, GPU and memory cost.");
+            RemixGui::DragFloat("Vegetation Radius", &KenshiOptions::kenshiVegetationAntiCullingRadiusObject(),
+                                50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Forest pages: batched trees and bushes, static or wind-animated.\n"
+              "Separate from rocks and cliffs. 0 leaves them to native culling.");
+            RemixGui::DragFloat("Grass Radius", &KenshiOptions::kenshiGrassAntiCullingRadiusObject(),
+                                50.0f, 0.0f, 10000.0f, "%.0f", sliderFlags);
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Grass pages. 0 leaves grass to native culling.");
           RemixGui::Checkbox("Terrain Anti-Culling", &KenshiTerrainOptions::antiCullingObject());
           RemixGui::SetTooltipToLastWidgetOnHover(
-            "Keep nearby off-screen terrain available for shadows and lighting.\n"
-            "Changes live. Off restores native terrain culling for a performance comparison.");
-          bool cacheTerrainBounds = terrain_bounds::enabled();
-          if (ImGui::Checkbox("Cache Mesh Bounds", &cacheTerrainBounds))
-            terrain_bounds::requestedEnabled.store(cacheTerrainBounds, std::memory_order_relaxed);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Reuse bounds for unchanged terrain and non-terrain shadow position data. Changes live.\n"
-            "Default on; this test control is not saved.");
-          if (ImGui::Button("Verify Next 64 Cached Mesh Bounds"))
-            terrain_bounds::requestedVerification.store(64, std::memory_order_relaxed);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Recompute the next 64 cache hits and log any difference.\n"
-            "Temporary verification only; do not use during a timing comparison.");
-          bool preparedTerrain = prepared_terrain::enabled.load(std::memory_order_relaxed);
-          if (ImGui::Checkbox("Reuse Prepared Terrain", &preparedTerrain)) {
-            prepared_terrain::enabled.store(preparedTerrain, std::memory_order_relaxed);
-            prepared_terrain::invalidate();
-          }
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Reuse prepared ground-terrain draws while their inputs are unchanged.\n"
-            "Changes live; not saved. Changed inputs use normal preparation.");
-          if (ImGui::Button("Verify Next 64 Prepared Terrain Draws"))
-            prepared_terrain::verifyRemaining.store(64, std::memory_order_relaxed);
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Compare CPU draw outputs against normal preparation for 64 cache hits.\n"
-            "A mismatch disables reuse. Keep off during timing comparisons.");
-          if (terrain_profile::enabled()) {
-            bool bypassTerrain = terrain_profile::requestedBypass.load(std::memory_order_relaxed);
-            if (ImGui::Checkbox("Bypass Terrain Processing (CPU test)", &bypassTerrain))
-              terrain_profile::requestedBypass.store(bypassTerrain, std::memory_order_relaxed);
-            RemixGui::SetTooltipToLastWidgetOnHover(
-              "Remove terrain from ray tracing and skip its bridge preparation.\n"
-              "Diagnostic only; also suppresses terrain colour draws.\n"
-              "Changes at the next frame boundary. Turn off to restore terrain.\n"
-              "Does not change saved settings; resets off on launch.");
-          }
-          RemixGui::DragFloat("Terrain Off-Screen Radius", &KenshiTerrainOptions::antiCullingRadiusObject(),
+              "Keep nearby off-screen terrain available for shadows and lighting. Changes live.");
+            RemixGui::DragFloat("Terrain Radius", &KenshiTerrainOptions::antiCullingRadiusObject(),
                               50.0f, 100.0f, FLT_MAX, "%.0f", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover(
             "Game units from the camera to the nearest point of each terrain section's bounds.\n"
             "Ctrl+click to type a radius. Minimum 100; no fixed upper limit.\n"
-            "Changes live. Larger values retain more terrain and cost more performance.\n"
-            "Native terrain LOD and loading remain unchanged.");
+              "Larger values retain more terrain and cost more performance.");
+            RemixGui::Checkbox("Light Anti-Culling", &KenshiOptions::kenshiLightAntiCullingObject());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "Keep local lights the game culls off-screen while their light still reaches the screen.\n"
+              "Not needed while Kenshi's Light List is in use, which has them all.");
           ImGui::Unindent();
         }
-
-        if (RemixGui::CollapsingHeader("Capture CPU##Kenshi", collapsingHeaderClosedFlags)) {
-          ImGui::Indent();
-          ImGui::TextWrapped("V857/V858 capture-layer CPU reductions. Each switch changes live; off restores the earlier behaviour.");
-          RemixGui::Checkbox("Reuse Prepared Meshes", &KenshiOptions::kenshiCpuPreparedMeshesObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Reuse the prepared result of an unchanged rigid mesh draw, as terrain\n"
-            "already does. Only the transforms come from the current draw.");
-          RemixGui::Checkbox("Classify Shaders Once", &KenshiOptions::kenshiCpuShaderClassificationObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Run the sun, fog and light detectors only for shaders that declare their\n"
-            "constants, and reject non-triangle draws before them.");
-          RemixGui::Checkbox("Reuse Frame Camera", &KenshiOptions::kenshiCpuFrameCameraReuseObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Give a draw the frame's established camera when its own matrices already\n"
-            "match it, instead of rebuilding view and projection from the draw.");
-          RemixGui::Checkbox("Lean Enqueue", &KenshiOptions::kenshiCpuLeanEnqueueObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Move each prepared draw to the render thread instead of copying it, and\n"
-            "batch commands in 16 KiB chunks instead of 4 KiB.");
-          RemixGui::Checkbox("Early Offscreen Reject", &KenshiOptions::kenshiCpuEarlyOffscreenRejectObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Drop shadow-map, reflection and cubemap draws before any capture work.\n"
-            "They never reach the RT scene.");
-          RemixGui::Checkbox("Camera Before Discovery", &KenshiOptions::kenshiCpuCameraBeforeDiscoveryObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Prove a draw's camera from its own matrices before the generic projection\n"
-            "search, and remember the result for that draw's shape.");
-          RemixGui::Checkbox("Inline Hash Jobs", &KenshiOptions::kenshiCpuInlineHashesObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Compute geometry hashes that need no buffer reads on the render thread\n"
-            "instead of handing a trivial job to a worker.");
-          RemixGui::Checkbox("Fast Cache Keys", &KenshiOptions::kenshiCpuFastKeysObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Build terrain and material cache keys from per-shader layouts in reused\n"
-            "buffers. The keys themselves are unchanged.");
-          RemixGui::Checkbox("Interior Slot Cache", &KenshiOptions::kenshiCpuInteriorSlotCacheObject());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "Find a shader's interior clip texture slot once instead of searching its\n"
-            "texture names on every draw.");
           ImGui::Unindent();
         }
 
@@ -4765,6 +4769,14 @@ namespace dxvk {
             ImGui::PopID();
             ImGui::Unindent();
           }
+        } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::Sharc) {
+          if (RemixGui::CollapsingHeader("SHaRC", collapsingHeaderClosedFlags)) {
+            ImGui::Indent();
+            ImGui::PushID("SHaRC");
+            common->metaSharc().showImguiSettings();
+            ImGui::PopID();
+            ImGui::Unindent();
+          }
         } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache) {
           if (RemixGui::CollapsingHeader("RTX Neural Radiance Cache", collapsingHeaderClosedFlags)) {
 
@@ -5019,9 +5031,8 @@ namespace dxvk {
       RemixGui::Checkbox("Enable Terminator Offset", &RtxOptions::ShadowTerminator::enableOffsetObject());
       ImGui::Indent();
       ImGui::BeginDisabled(!RtxOptions::ShadowTerminator::enableOffset());
-      ImGui::TextWrapped("NOTE: The options below are metric (ensure a correct scene scale).");
-      RemixGui::DragFloat("Area Threshold (in meters^2)", &RtxOptions::ShadowTerminator::maxAreaObject(), 0.01f, 0.f, 100.f);
-      RemixGui::DragFloat("Max Offset Length (in meters)", &RtxOptions::ShadowTerminator::maxLengthObject(), 0.01f, 0.f, 1.f);
+      RemixGui::DragFloat("Angle Limit, Buildings and Rocks (degrees)", &RtxOptions::ShadowTerminator::maxAngleObject(), 0.5f, 0.f, 89.f);
+      RemixGui::DragFloat("Angle Limit, Ground and Characters (degrees)", &RtxOptions::ShadowTerminator::maxAngleGroundObject(), 0.5f, 0.f, 89.f);
       ImGui::EndDisabled();
       ImGui::Unindent();
 

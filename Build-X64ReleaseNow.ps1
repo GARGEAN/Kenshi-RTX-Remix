@@ -331,6 +331,7 @@ $meson = Select-Tools $vsPath
 Repair-FutureTimestamps
 Ensure-Deps -SkipFetch:$NoDepsFetch
 & (Join-Path $Root 'scripts-common\ensure-fg-runtime.ps1') -VerifyOnly:$NoDepsFetch
+& (Join-Path $Root 'scripts-common\ensure-sharc.ps1') -VerifyOnly:$NoDepsFetch
 
 if (-not $NoClean -and (Test-Path -LiteralPath $BuildDir)) {
   Write-Step "Removing stale build directory: $BuildDir"

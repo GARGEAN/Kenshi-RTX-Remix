@@ -67,6 +67,9 @@ if cpu_family == 'x86_64'
   fg_runtime_check = run_command('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', fg_runtime_script, fg_runtime_args, check: true)
   message(fg_runtime_check.stdout().strip())
+  sharc_check = run_command('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', join_paths(global_src_root_norm, 'scripts-common/ensure-sharc.ps1'), fg_runtime_args, check: true)
+  message(sharc_check.stdout().strip())
 endif
 
 if cpu_family == 'x86'

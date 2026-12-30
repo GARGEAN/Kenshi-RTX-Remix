@@ -1,0 +1,280 @@
+#pragma once
+
+#include "rtx/utility/kenshi_dust.slangh"
+
+// Kenshi's dust, smoke, fire and rain, of which a camera ray can cross
+// hundreds.
+//
+// A sprite needs its vertex colour and one texture, not the evaluation of a
+// whole surface and material. Light changes slowly along a ray, so it is looked
+// up for four distances and not for every sprite. These four are blended in
+// order; within one, the order in which the ray finds the sprites makes no
+// difference. None may be left out: which ones that would be changes whenever
+// the acceleration structure is rebuilt, and dense dust would flicker.
+
+// What the last layers resolved in this pixel let through, and their distance.
+static vec2 kenshiDustSeen = vec2(1.0f, 0.0f);
+
+struct KenshiParticleLayers
+{
+  // Sums over the sprites, weighted by their optical thickness. One between two
+  // of the distances counts partly for each, so that nothing jumps as it moves.
+  vec4 thickness, distance;
+  vec4 litR, litG, litB;    // lit by the light at that distance
+  vec4 glowR, glowG, glowB; // giving light, or added to the picture by the game
+  vec3 rain;
+
+  static KenshiParticleLayers create()
+  {
+    KenshiParticleLayers layers;
+    layers.thickness = layers.distance = vec4(0.0f);
+    layers.litR = layers.litG = layers.litB = vec4(0.0f);
+    layers.glowR = layers.glowG = layers.glowB = vec4(0.0f);
+    layers.rain = vec3(0.0f);
+    return layers;
+  }
+
+  [mutating] void add(float hitDistance, float opacity, vec3 lit, vec3 glow)
+  {
+    const float slice = min(log2(1.0f + hitDistance * (1.0f / 400.0f)), 3.0f);
+    const vec4 weight = saturate(1.0f - abs(vec4(slice) - vec4(0.0f, 1.0f, 2.0f, 3.0f)))
+      * -log(1.0f - min(opacity, 0.9999f));
+    thickness += weight;
+    distance += weight * hitDistance;
+    litR += weight * lit.r;
+    litG += weight * lit.g;
+    litB += weight * lit.b;
+    glowR += weight * glow.r;
+    glowG += weight * glow.g;
+    glowB += weight * glow.b;
+  }
+
+#ifdef RESOLVE_OPACITY_LIGHTING_APPROXIMATION
+  // Adds what the camera sees of them, returns how much of what is behind shows through.
+  float resolve(Ray ray, PortalSpace2BitsType portalSpace, vec3 radianceAttenuation, inout vec3 radiance)
+  {
+    radiance += rain * radianceAttenuation;
+    float transmittance = 1.0f;
+    float covered = 0.0f;
+    for (uint i = 0; i < 4u; ++i)
+    {
+      if (thickness[i] <= 0.0f)
+        continue;
+      const float share = 1.0f / thickness[i];
+      const float through = exp(-thickness[i]);
+      const float at = distance[i] * share;
+      vec3 colour = vec3(glowR[i], glowG[i], glowB[i]);
+      const vec3 lit = vec3(litR[i], litG[i], litB[i]);
+      if (any(lit > 0.0f))
+      {
+        MinimalSurfaceInteraction place;
+        // The light is only known up to the end of the volume. Beyond it, take the
+        // light from where the ray leaves the volume, or distant dust would be
+        // black.
+        place.position = ray.origin + ray.direction * min(at, 0.97f * cb.volumeArgs.froxelMaxDistance);
+        place.positionError = 0.0f;
+        vec3 light = cb.kenshiParticleLightIntensity
+          * evalVolumetricNEE(VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg, cb.volumeArgs,
+              place, -ray.direction, portalSpaceToVolumeHint(portalSpace));
+        light += max(cb.kenshiDustFloor - calcBt709Luminance(light), 0.0f);
+        colour += lit * light;
+      }
+      radiance += colour * share * (1.0f - through) * transmittance * radianceAttenuation
+        * calcVolumetricAttenuation(cb.volumeArgs, none, false, at, ray.origin, ray.direction);
+      covered += transmittance * (1.0f - through) * at;
+      transmittance *= through;
+    }
+    kenshiDustSeen = vec2(transmittance, covered / max(1.0f - transmittance, 1e-6f));
+    return transmittance;
+  }
+#endif
+};
+
+// Makes the thick parts of a puff denser and brighter and its rims thinner than the
+// game has them, as dense dust shows no shape otherwise. Rims must not get darker,
+// that draws black outlines. What is a rim follows from the texture alone: by the
+// final opacity faint dust would be all rim and vanish. Close to solid pieces, like
+// stones and leaves, stay as they are. Returns the scale of the colour and of the
+// opacity.
+vec2 kenshiDustDefinition(float texture, float opacity)
+{
+  const float loose = 1.0f - smoothstep(0.55f, 0.9f, opacity);
+  const float density = pow(clamp(2.0f * texture, 0.001f, 1.6f), 0.5f * cb.kenshiDustDefinition);
+  return vec2(1.0f + smoothstep(0.4f, 0.9f, texture) * loose * 0.15f * cb.kenshiDustDefinition,
+    min(1.0f + (density - 1.0f) * loose, max(0.98f / max(opacity, 0.01f), 1.0f)));
+}
+
+struct KenshiParticleFeedback
+{
+  uint stamp;
+  uint mip;
+};
+
+// Evaluates a hit on one of the sprites. False if the surface needs the full
+// evaluation after all. Sprites the game blends get the colours the whole
+// sprite would have; those it adds keep the ones they were tuned with.
+bool kenshiParticleAdd(
+  Surface surface, uint surfaceIndex, uint8_t materialType,
+  RayHitInfo hit, Ray ray,
+  inout KenshiParticleLayers layers, inout KenshiParticleFeedback feedback, out bool seen)
+{
+  seen = false;
+  if (!surface.isParticle || surface.isDecal || surface.isMatte || surface.isFullyOpaque || surface.kenshiDistantTown
+   || materialType != surfaceMaterialTypeOpaque
+   || surface.texcoordGenerationMode != uint(TexGenMode::None)
+   || surface.texcoordBufferIndex == BINDING_INDEX_INVALID)
+    return false;
+
+  const OpaqueSurfaceMaterial material = opaqueSurfaceMaterialCreate(surfaceMaterials[surfaceIndex]);
+  const uint special = OPAQUE_SURFACE_MATERIAL_FLAG_USE_THIN_FILM_LAYER
+    | OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_IS_THIN_FILM_THICKNESS
+    | OPAQUE_SURFACE_MATERIAL_FLAG_IGNORE_ALPHA_CHANNEL
+    | OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET
+    | OPAQUE_SURFACE_MATERIAL_FLAG_HAS_DISPLACEMENT
+    | OPAQUE_SURFACE_MATERIAL_FLAG_USE_SECONDARY_TEXTURE_FOR_OPACITY
+    | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_TERRAIN_BLEND
+    | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_CHARACTER_HEAD
+    | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_DUAL_TEXTURE_SET
+    | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_COLOR_MASK
+    | OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_CHARACTER_VEST;
+  if ((uint(material.flags) & special) != 0u
+   || material.albedoOpacityTextureIndex == BINDING_INDEX_INVALID
+   || material.tangentTextureIndex != BINDING_INDEX_INVALID
+   || (material.emissiveColorTextureIndex != BINDING_INDEX_INVALID
+    && material.emissiveColorTextureIndex != material.albedoOpacityTextureIndex))
+    return false;
+
+  uint idx[3];
+  [unroll]
+  for (uint i = 0; i < 3; ++i)
+  {
+    idx[i] = hit.primitiveIndex * 3 + i + surface.firstIndex;
+    if (surface.indexBufferIndex != BINDING_INDEX_INVALID)
+      idx[i] = surface.indexStride == 4
+        ? BUFFER_ARRAY(indices32, surface.indexBufferIndex, idx[i])
+        : uint(BUFFER_ARRAY(indices, surface.indexBufferIndex, idx[i]));
+  }
+  const vec3 bary = uintToBarycentrics(hit.barycentricCoordinates);
+
+  vec4 vertexColor = vec4(1.0f);
+  if (surface.color0BufferIndex != BINDING_INDEX_INVALID)
+  {
+    vec4 colors[3];
+    [unroll]
+    for (uint i = 0; i < 3; ++i)
+    {
+      const uint bits = floatBitsToUint(BUFFER_ARRAY(geometries, surface.color0BufferIndex,
+        (idx[i] * uint(surface.color0Stride) + surface.color0Offset) / 4));
+      colors[i] = vec4((bits >> 16) & 0xffu, (bits >> 8) & 0xffu, bits & 0xffu, bits >> 24) * (1.0f / 255.0f);
+    }
+    vertexColor = interpolateHitAttribute(colors, bary);
+  }
+  // Faded out, or a place in the game's list that no sprite uses.
+  if (surface.modulateVertexAlpha && vertexColor.a <= 0.0f && !surface.isEmissiveBlend)
+    return true;
+
+  vec3 positions[3];
+  vec2 texcoords[3];
+  [unroll]
+  for (uint i = 0; i < 3; ++i)
+  {
+    const uint p = (idx[i] * uint(surface.positionStride) + surface.positionOffset) / 4;
+    const uint t = (idx[i] * uint(surface.texcoordStride) + surface.texcoordOffset) / 4;
+    positions[i] = mul(surface.objectToWorld, vec4(
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, p + 0),
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, p + 1),
+      BUFFER_ARRAY(geometries, surface.positionBufferIndex, p + 2), 1.0f));
+    texcoords[i] = mul(surface.textureTransform, vec4(
+      BUFFER_ARRAY(geometries, surface.texcoordBufferIndex, t + 0),
+      BUFFER_ARRAY(geometries, surface.texcoordBufferIndex, t + 1), 1.0f, 1.0f));
+  }
+
+  const vec3 position = interpolateHitAttribute(positions, bary);
+  if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, cb.camera, position) || isSurfaceClippedAt(surface, position))
+    return true;
+
+  const vec3 areaNormal = cross(positions[1] - positions[0], positions[2] - positions[0]);
+  const float twoArea = length(areaNormal);
+  vec2 coordinates = sanitize(interpolateHitAttribute(texcoords, bary), vec2(0.0f));
+  vec2 gradientX, gradientY;
+  vec3 unusedX, unusedY;
+  computeAnisotropicEllipseAxes(
+    position, areaNormal / max(twoArea, 1e-20f), max(twoArea, 1e-20f), ray.direction,
+    ray.coneRadius + ray.spreadAngle * hit.hitDistance, positions, texcoords, coordinates,
+    gradientX, gradientY, unusedX, unusedY);
+  if (!surface.skipSurfaceInteractionSpritesheetAdjustment)
+    calcSpriteSheetAdjustment(coordinates, gradientX, gradientY, cb.timeSinceStartSeconds,
+      surface.spriteSheetRows, surface.spriteSheetCols, surface.spriteSheetFPS);
+
+  // Which detail of the texture is in use. Once for a ray and texture is enough.
+  if (material.samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID)
+  {
+    const uint mip = uint(calcMipLevelAccessedForSamplerFeedback(gradientX, gradientY));
+    if (feedback.stamp != uint(material.samplerFeedbackStamp) || mip < feedback.mip)
+    {
+      feedback.stamp = uint(material.samplerFeedbackStamp);
+      feedback.mip = mip;
+      uint32_t previous;
+      InterlockedMin(SamplerFeedbackBuffer[feedback.stamp], mip, previous);
+    }
+  }
+
+  const vec4 texel = textures[nonuniformEXT(uint(material.albedoOpacityTextureIndex))].SampleGrad(
+    samplers[nonuniformEXT(uint(material.samplerIndex))], coordinates, gradientX, gradientY);
+
+  // From here as in opaqueSurfaceMaterialInteractionCreate.
+  if (surface.isVertexColorBakedLighting)
+  {
+    vertexColor.rgb = max(vertexColor.rgb, vec3(1.0f / 255.0f));
+    vertexColor.rgb /= max(vertexColor.r, max(vertexColor.g, vertexColor.b));
+    vertexColor.rgb = mix(vec3(1.0f), vertexColor.rgb, float(cb.vertexColorStrength));
+  }
+  const vec3 blendConstantRGB = surface.blendConstantRGB;
+  vec3 albedo = surface.colorTextureChannel < 4 ? vec3(texel[surface.colorTextureChannel]) : texel.rgb;
+  vec3 emissive = material.emissiveColorTextureIndex != BINDING_INDEX_INVALID || surface.colorTextureChannel < 4
+    ? albedo : vec3(material.emissiveColorConstant);
+  albedo = resolveColorSource(surface.colorSource, albedo, vertexColor.rgb, blendConstantRGB);
+  emissive = resolveColorSource(surface.colorSource, emissive, vertexColor.rgb, blendConstantRGB);
+  const vec3 tint = (surface.modulateVertexColor ? vertexColor.rgb : vec3(1.0f))
+    * (surface.isTextureFactorBlend ? blendConstantRGB : vec3(1.0f));
+  albedo *= tint;
+  emissive *= tint;
+
+  float opacity = surface.opacityTextureChannel < 4 ? texel[surface.opacityTextureChannel] : texel.a;
+  const float textureOpacity = opacity;
+  opacity = resolveAlphaSource(surface.alphaSource, opacity, vertexColor.a, surface.blendConstantAlpha);
+  if (surface.modulateVertexAlpha)
+    opacity *= vertexColor.a;
+  float emissiveInfluence = 1.0f;
+  calcOpaqueSurfaceMaterialOpacity(albedo, opacity, surface, opacity, emissiveInfluence, cb.wboitEnabled);
+
+  if (!surface.colorTextureIsSrgb)
+    albedo = gammaToLinear(albedo);
+  if (material.emissiveColorTextureIndex == BINDING_INDEX_INVALID || !surface.emissiveTextureIsSrgb)
+    emissive = gammaToLinear(emissive);
+  albedo = saturate(albedo * cb.opaqueMaterialArgs.albedoScale + cb.opaqueMaterialArgs.albedoBias);
+  emissive *= emissiveInfluence * material.emissiveIntensity;
+
+  // Fades where it comes close to what is behind it.
+  const float soft = saturate((ray.tMax - hit.hitDistance) / (ray.tMax * uint16BitsToF32(cb.particleSoftnessFactor)));
+  if (surface.isKenshiRain)
+  {
+    layers.rain += emissive * (cb.kenshiRainEmissionScale * soft)
+      * calcVolumetricAttenuation(cb.volumeArgs, none, false, hit.hitDistance, ray.origin, ray.direction);
+    seen = true;
+    return true;
+  }
+
+  if (opacity > 0.0f && soft > 0.0f)
+  {
+    // The plain weighted blending multiplies the colour by the opacity twice and
+    // by wboitEnergyLossCompensation, which makes the thin parts of dust dark
+    // and the dense ones glow. Fire and sparks were tuned with it.
+    const bool added = surface.isEmissiveBlend || cb.kenshiParticleLayers == 2u;
+    const vec2 shape = added ? vec2(cb.wboitEnergyLossCompensation * soft, 1.0f) : kenshiDustDefinition(textureOpacity, opacity);
+    const float scale = shape.x;
+    layers.add(hit.hitDistance, opacity * shape.y * soft, albedo * scale * (added ? opacity : 1.0f), emissive * scale * (added ? 1.0f : 1.0f / opacity));
+    seen = true;
+  }
+  return true;
+}

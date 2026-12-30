@@ -337,7 +337,12 @@ vec3 evalVolumetricNEE(
       translatedWorldPosition);
 
   #ifndef VOLUME_LIGHTING_NO_JITTER
+    // The jitter must not carry a place inside the volume onto its border, which counts as outside below. Dust
+    // and glass would get a dark, grainy rim near the edges of the view.
+    const bool insideVolume = all(virtualFroxelUVW > 0.0f) && all(virtualFroxelUVW < 1.0f);
     virtualFroxelUVW = calculateJitteredFroxelUvw(volumeArgs, virtualFroxelUVW);
+    if (insideVolume)
+      virtualFroxelUVW.xy = clamp(virtualFroxelUVW.xy, vec2(1.0e-4f), vec2(1.0f - 1.0e-4f));
   #endif
     
     if (all(virtualFroxelUVW > 0.0f) && all(virtualFroxelUVW < 1.0f))

@@ -335,13 +335,6 @@ vec3 calcShadowTerminatorOffset(
 
   vec3 terminatorOffset = bary.x * tmpu + bary.y * tmpv + bary.z * tmpw;
 
-  // renormalize, if too long
-  float flen = length(terminatorOffset);
-  if (flen > cb.shadowTerminatorMaxLength)
-  {
-    terminatorOffset *= cb.shadowTerminatorMaxLength / flen;
-  }
-
   return sanitize(terminatorOffset, vec3(0));
 }
 
@@ -599,27 +592,38 @@ SurfaceInteraction surfaceInteractionCreate<let GenerateTangents : bool>(
     normals[1] = safeNormalize(mul(surface.normalObjectToWorld, normals[1]), triangleNormal);
     normals[2] = safeNormalize(mul(surface.normalObjectToWorld, normals[2]), triangleNormal);
 
-    // Really the only reason to flip this normal is for double-sided geometry.  Do not flip based on view vector!
+    // Kenshi lights grass as if every blade faced straight up, from both sides
+    // (wet mode 4 is its grass shader). Only the direct scene's grass has
+    // normals at all.
+    if (surface.kenshiWetMode == 4u)
+    {
+      normals[0] = normals[1] = normals[2] = vec3(0.0f, 1.0f, 0.0f);
+    }
+    else
+    {
+      // Really the only reason to flip this normal is for double-sided geometry.  Do not flip based on view vector!
     normals[0] *= dot(normals[0], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
     normals[1] *= dot(normals[1], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
     normals[2] *= dot(normals[2], flippedTriangleNormal) >= float16_t(0.0) ? 1 : -1;
+    }
 
     const vec3 interpolatedNormal = safeNormalize(interpolateHitAttribute(normals, bary), triangleNormal);
     const vec3 geometryNormal = getBentNormal(flippedTriangleNormal, interpolatedNormal, ray.direction);
 
     if (cb.shadowTerminatorEnableOffset)
     {
-      float maxQuadArea = cb.shadowTerminatorMaxArea;
-
-      // if triangle is small, apply the shadow terminator offset
-      // but on large triangles, skip it, as it introduces light leaking
-      float termScale = 1.0 - smoothstep(maxQuadArea * 0.5, maxQuadArea, worldTwoTriangleArea);
+      // The offset follows from the triangle's own curvature, so it needs no size limit. How far the vertex
+      // normals stand off the triangle tells a curve from an edge; shadowTerminatorScale() decides by it.
+      surfaceInteraction.shadowTerminatorCos = min(dot(normals[0], flippedTriangleNormal),
+        min(dot(normals[1], flippedTriangleNormal), dot(normals[2], flippedTriangleNormal)));
 
       // since 'surface.normalBufferIndex' is defined, the geometry normal is not flat across the triangle,
       // we need to apply the shadow terminator fix to prevent harsh shadow edges
       vec3 terminatorOffset = calcShadowTerminatorOffset(worldPositions, normals, bary, rayInteraction.viewDirection);
       // project onto the normal: it's more coarse, but requires only vec1 storage instead of vec3
-      surfaceInteraction.shadowTerminatorOffset = termScale * max(0, dot(terminatorOffset, geometryNormal));
+      surfaceInteraction.shadowTerminatorOffset = max(0, dot(terminatorOffset, geometryNormal));
+      // The neighbours that can hide this point are about as large as this triangle.
+      surfaceInteraction.shadowTerminatorReach = 3.0 * sqrt(max(0, worldTwoTriangleArea));
     }
 
     surfaceInteraction.geometryNormal = geometryNormal;

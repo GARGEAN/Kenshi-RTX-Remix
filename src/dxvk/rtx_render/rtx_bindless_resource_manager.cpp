@@ -26,6 +26,7 @@
 #include "rtx_scene_manager.h"
 #include "rtx_resources.h"
 #include "rtx_bindless_resource_manager.h"
+#include "rtx_kenshi_residency.h"
 
 #include "../shaders/rtx/pass/common_binding_indices.h"
 #include "../dxvk_descriptor.h"
@@ -121,6 +122,7 @@ namespace dxvk {
       if constexpr (Type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
         Rc<DxvkImageView> imageView = engineObject.getImageViewRc();
         if (imageView != nullptr) {
+          imageView = kenshi_residency::view(ctx, imageView);
           descriptorInfos[idx].sampler = nullptr;
           descriptorInfos[idx].imageView = imageView->handle();
           descriptorInfos[idx].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -201,6 +203,7 @@ namespace dxvk {
     const VkDescriptorImageInfo dummySampler = m_device->getCommon()->dummyResources().samplerDescriptor();
 
     createDescriptorSet<VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE>(ctx, rtTextures, dummyImage);
+    kenshi_residency::finishCopies(ctx);
     createDescriptorSet<VK_DESCRIPTOR_TYPE_STORAGE_BUFFER>(ctx, rtBuffers, dummyBuffer);
     createDescriptorSet<VK_DESCRIPTOR_TYPE_SAMPLER>(ctx, samplers, dummySampler);
 

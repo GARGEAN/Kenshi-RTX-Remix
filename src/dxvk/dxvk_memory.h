@@ -366,6 +366,7 @@ namespace dxvk {
     DxvkMemoryType*       m_type;
     DxvkDeviceMemory      m_memory;
     DxvkMemoryFlags       m_hints;
+    uint64_t              m_emptySince = 0; // milliseconds, while empty
     
     std::vector<FreeSlice> m_freeList;
 
@@ -468,6 +469,13 @@ namespace dxvk {
      *   be used very sparingly.
      */
     void freeUnusedChunks();
+
+    // Vulkan wants memory behind every image, even one that is only a name
+    // for a buffer (DxvkImage::stored). Those share a block nothing ever reads.
+    VkDeviceMemory unusedImageMemory(const VkMemoryRequirements& need);
+
+    // Returns blocks that have been empty for a while. Call now and then.
+    void trimEmptyChunks();
     // Read-only occupancy census; the caller rate-limits it. No allocator policy change.
     void logMemoryOwnership(uint32_t frame, const char* reason);
     // V852: chunk occupancy per hint class (RtScene, Small, ...); census only.
@@ -483,6 +491,10 @@ namespace dxvk {
     
     std::array<DxvkMemoryHeap, VK_MAX_MEMORY_HEAPS> m_memHeaps;
     std::array<DxvkMemoryType, VK_MAX_MEMORY_TYPES> m_memTypes;
+
+    struct UnusedBlock { VkDeviceMemory memory; VkDeviceSize size; uint32_t type; };
+    dxvk::mutex m_unusedMutex;
+    std::vector<UnusedBlock> m_unusedBlocks;
 
     DxvkMemory tryAlloc(
       const VkMemoryRequirements*             req,
@@ -534,7 +546,10 @@ namespace dxvk {
             VkDeviceSize          allocationSize) const;
 
     void freeEmptyChunks(
-      const DxvkMemoryHeap*       heap);
+      const DxvkMemoryHeap*       heap,
+            uint64_t              minimumMs = 0);
+
+    void trimEmptyChunks(DxvkMemoryType* type);
 
   };
   

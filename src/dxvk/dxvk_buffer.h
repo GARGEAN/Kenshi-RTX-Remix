@@ -149,6 +149,10 @@ namespace dxvk {
     VkDeviceSize requiredAlignmentOverride = 1;
     // NV-DXVK end
 
+    // Stay out of video memory. The driver puts memory without property flags
+    // there too, so this asks for host visible memory, unmapped for users.
+    bool inSystemMemory = false;
+
     // Shared handle info
     DxvkSharedHandleInfo sharing;
   };
@@ -498,7 +502,7 @@ namespace dxvk {
       slice.handle = handle.buffer;
       slice.length = m_physSliceLength;
       slice.offset = m_physSliceStride * index;
-      slice.mapPtr = handle.memory.mapPtr(slice.offset);
+      slice.mapPtr = m_info.inSystemMemory ? nullptr : handle.memory.mapPtr(slice.offset);
       m_freeSlices.push_back(slice);
     }
 
@@ -525,8 +529,33 @@ namespace dxvk {
       m_contentCookie.store(cookie, std::memory_order_relaxed);
     }
 
+    // See DxvkImage.
+    bool keptInSystemMemory() const {
+      return m_info.inSystemMemory;
+    }
+
+    // Only for what the GPU does not use yet. Never read through it.
+    void* systemMemoryPtr() const {
+      return m_info.inSystemMemory ? m_buffer.memory.mapPtr(0) : nullptr;
+    }
+
+    // The same if the CPU can also read it at full speed.
+    void* cachedSystemMemoryPtr() const {
+      return m_info.inSystemMemory && (m_buffer.memory.propertyFlags() & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+        ? m_buffer.memory.mapPtr(0) : nullptr;
+    }
+
+    void noteWrite(uint32_t frame) {
+      m_lastWrite.store(frame, std::memory_order_relaxed);
+    }
+
+    uint32_t lastWrite() const {
+      return m_lastWrite.load(std::memory_order_relaxed);
+    }
+
   private:
     std::atomic<uint64_t> m_contentCookie = { 0ull };
+    std::atomic<uint32_t> m_lastWrite = { 0u };
   // NV-DXVK end
 
   // NV-DXVK start: buffer clones for orphaned slices

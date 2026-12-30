@@ -20,11 +20,20 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #pragma once
+#ifndef ENABLE_SHARC
+#define ENABLE_SHARC 0
+#endif
+#ifndef SHARC_UPDATE
+#define SHARC_UPDATE 0
+#endif
 
 #include "rtx/pass/integrate/integrate_indirect_binding_indices.h"
 
 #include "rtx/algorithm/rtxdi/rtxdi.slangh"
 #include "rtx/utility/shader_types.slangh"
+#if ENABLE_SHARC
+#include "rtx/pass/sharc/sharc_bindings.slangh"
+#endif
 
 // Shared Inputs
 
@@ -48,6 +57,14 @@ Texture2D<uint> SharedSurfaceIndex;
 
 layout(rg16ui, binding = INTEGRATE_INDIRECT_BINDING_SHARED_SUBSURFACE_DATA_INPUT)
 Texture2D<uint2> SharedSubsurfaceData;
+
+#if SHARC_UPDATE
+layout(r32ui, binding = INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA0_INPUT)
+Texture2D<uint> SharedMaterialData0;
+
+layout(r32ui, binding = INTEGRATE_INDIRECT_BINDING_SHARED_MATERIAL_DATA1_INPUT)
+Texture2D<uint> SharedMaterialData1;
+#endif
 
 // Inputs
 

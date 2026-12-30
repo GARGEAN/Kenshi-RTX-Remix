@@ -3367,6 +3367,7 @@ namespace dxvk {
           D3D11Buffer*                      pBuffer,
           UINT                              Offset,
           UINT                              Stride) {
+    if (pBuffer != nullptr) pBuffer->MarkDrawn();
     EmitCs([
       cSlotId       = Slot,
       cBufferSlice  = pBuffer != nullptr ? pBuffer->GetBufferSlice(Offset) : DxvkBufferSlice(),
@@ -3381,6 +3382,7 @@ namespace dxvk {
           D3D11Buffer*                      pBuffer,
           UINT                              Offset,
           DXGI_FORMAT                       Format) {
+    if (pBuffer != nullptr) pBuffer->MarkDrawn();
     VkIndexType indexType = Format == DXGI_FORMAT_R16_UINT
       ? VK_INDEX_TYPE_UINT16
       : VK_INDEX_TYPE_UINT32;
@@ -3508,6 +3510,19 @@ namespace dxvk {
     ByteCount = std::min(dstLength - DstOffset, ByteCount);
     ByteCount = std::min(srcLength - SrcOffset, ByteCount);
 
+    pSrcBuffer->MarkDrawn(); // read by the GPU from here on
+    {
+      const DxvkBufferSliceHandle source = pSrcBuffer->GetMappedSlice();
+      const bool readable = source.mapPtr != nullptr && source.length >= SrcOffset + ByteCount
+        && GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && !pSrcBuffer->IsGpuWritten();
+      if (readable && pSrcBuffer->Desc()->Usage != D3D11_USAGE_DEFAULT && !pSrcBuffer->Desc()->BindFlags
+          && (pSrcBuffer->Desc()->CPUAccessFlags & D3D11_CPU_ACCESS_WRITE)
+          && pDstBuffer->WriteInPlace(size_t(DstOffset), static_cast<const uint8_t*>(source.mapPtr) + SrcOffset, size_t(ByteCount)))
+        return;
+      pDstBuffer->SeparateCopy();
+      pDstBuffer->MarkGpuWritten();
+    }
+
     // Index shadow, copy path: OGRE fills device-local index buffers by copying from a CPU-written
     // staging buffer rather than through UpdateSubresource. Mirror the data into the destination's
     // shadow here; without a readable index range a draw's vertices cannot be bounded.
@@ -3551,6 +3566,10 @@ namespace dxvk {
       if (srcBytes != nullptr && srcMapped.length >= SrcOffset + ByteCount) {
         pDstBuffer->UpdateVertexShadow(
           size_t(DstOffset), srcBytes + SrcOffset, size_t(ByteCount));
+      } else if (!DstOffset) {
+        size_t known = 0;
+        const void* start = pSrcBuffer->GetVertexStart(size_t(SrcOffset), known);
+        pDstBuffer->SetVertexStart(start, std::min(known, size_t(ByteCount)));
       }
     }
 
@@ -3933,6 +3952,10 @@ namespace dxvk {
           UINT                              Length,
     const void*                             pSrcData) {
     prepared_terrain::written(pDstBuffer);
+    if (GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && pDstBuffer->WriteInPlace(Offset, pSrcData, Length))
+      return;
+    pDstBuffer->SeparateCopy();
+    pDstBuffer->MarkGpuWritten();
     DxvkBufferSlice bufferSlice = pDstBuffer->GetBufferSlice(Offset, Length);
 
     // Mirror index-buffer writes into the CPU shadow the RT submit path uses to size a draw's vertex

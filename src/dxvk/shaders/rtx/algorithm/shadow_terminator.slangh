@@ -1,0 +1,30 @@
+#pragma once
+
+// What the shadow terminator offset applies to. The offset itself is calculated in surface_interaction.slangh and
+// used in visibility.slangh.
+
+#include "rtx/concept/surface/surface.slangh"
+#include "rtx/concept/surface_material/surface_material.slangh"
+
+bool isKenshiGround(uint surfaceIndex)
+{
+  const MemoryPolymorphicSurfaceMaterial material = surfaceMaterials[surfaceIndex];
+
+  // Rocks blend the ground's textures too, but they are objects with shadows of their own.
+  return material.isOpaque() && (material.data[0].x & OPAQUE_SURFACE_MATERIAL_FLAG_KENSHI_TERRAIN_BLEND) != 0u
+    && uint(surfaces[surfaceIndex].texcoordGenerationMode) != uint(TexGenMode::KenshiTerrainFeature);
+}
+
+// 1 on curved surfaces, 0 where the vertex normals stand so far off the triangle that it is an edge. An
+// offset there would light walls that are dark. The ground has no such walls, and on small triangles
+// (characters: up to 0.2 m, nothing left from 0.4 m on) the light would only be centimetres off.
+float shadowTerminatorScale(SurfaceInteraction surfaceInteraction, uint surfaceIndex)
+{
+  const float triangleSize = surfaceInteraction.shadowTerminatorReach / 3.0;
+  const float limit = isKenshiGround(surfaceIndex)
+    ? cb.shadowTerminatorGroundAngle
+    : lerp(cb.shadowTerminatorGroundAngle, cb.shadowTerminatorAngle, smoothstep(2.0, 4.0, triangleSize));
+  const float angle = acos(clamp(surfaceInteraction.shadowTerminatorCos, -1.0, 1.0));
+
+  return 1.0 - smoothstep(limit - radians(5.0), limit, angle);
+}

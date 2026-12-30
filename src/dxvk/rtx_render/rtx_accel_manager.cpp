@@ -45,6 +45,7 @@
 #include "dxvk_scoped_annotation.h"
 #include "rtx_options.h"
 #include "rtx_kenshi_options.h"
+#include "rtx_kenshi_scene.h"
 #include "rtx_kenshi_flicker_trace.h"
 #include <iomanip>
 
@@ -751,26 +752,25 @@ namespace dxvk {
     return newBlas;
   }
 
-  static void trackBlasBuildResources(Rc<DxvkContext> ctx, DxvkBarrierSet& execBarriers, const BlasEntry* blasEntry) {
+  // What the geometry buffers of all objects were used for before, for one barrier instead of one per object. Each
+  // would be a barrier for all memory, so one with all their stages and accesses does the same.
+  struct BlasInputUse {
+    VkPipelineStageFlags stages = 0;
+    VkAccessFlags access = 0;
+    bool any = false;
+  };
+
+  static void trackBlasBuildResources(const Rc<DxvkContext>& ctx, BlasInputUse& use, const BlasEntry* blasEntry) {
     ScopedCpuProfileZone();
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(blasEntry->modifiedGeometryData.positionBuffer.buffer());
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(blasEntry->modifiedGeometryData.indexBuffer.buffer());
 
-    execBarriers.accessBuffer(
-      blasEntry->modifiedGeometryData.positionBuffer.getSliceHandle(),
-      blasEntry->modifiedGeometryData.positionBuffer.buffer()->info().stages,
-      blasEntry->modifiedGeometryData.positionBuffer.buffer()->info().access,
-      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-      VK_ACCESS_SHADER_READ_BIT);
-
-    execBarriers.accessBuffer(
-      blasEntry->modifiedGeometryData.indexBuffer.getSliceHandle(),
-      blasEntry->modifiedGeometryData.indexBuffer.buffer()->info().stages,
-      blasEntry->modifiedGeometryData.indexBuffer.buffer()->info().access,
-      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-      VK_ACCESS_SHADER_READ_BIT);
-
-    execBarriers.recordCommands(ctx->getCommandList());
+    for (const auto* buffer : { &blasEntry->modifiedGeometryData.positionBuffer, &blasEntry->modifiedGeometryData.indexBuffer }) {
+      const auto& info = buffer->buffer()->info();
+      use.stages |= info.stages;
+      use.access |= info.access;
+    }
+    use.any = true;
   }
 
   void AccelManager::mergeInstancesIntoBlas(Rc<DxvkContext> ctx, 
@@ -784,6 +784,12 @@ namespace dxvk {
 
     auto& instances = instanceManager.getInstanceTable();
     const uint32_t currentFrame = m_device->getCurrentFrameId();
+    // The GPU measurement leaves out broken objects for one of its columns.
+    static bool leavingOut = false;
+    if (leavingOut != KenshiOptions::kenshiLeaveOutBroken()) {
+      leavingOut = !leavingOut;
+      instanceManager.notifySceneChanged();
+    }
     if ((kenshi_telemetry::enabled() && KenshiOptions::kenshiLogEntrySteal())) {
       for (const auto* instance : instances)
         KenshiFlickerTrace::add("candidate", str::format("updatedNow=",
@@ -850,6 +856,7 @@ namespace dxvk {
         }
         // Reassign surface indices (cleared by InstanceManager::resetSurfaceIndices at frame end)
         for (uint32_t i = 0; i < m_reorderedSurfaces.size(); ++i) {
+          if (const uint32_t copies = pointInstancerCopies(i)) { i += copies - 1u; continue; }
           m_reorderedSurfaces[i]->setSurfaceIndex(i);
         }
         // OMM still needs per-frame management
@@ -941,6 +948,7 @@ namespace dxvk {
               inst->isSubsurface() != cachedBucket.hasSssInstances;
 
             if (inst->isBlasDirty() ||
+                (leavingOut && kenshi_scene::leftOut(*inst)) ||
                 inst->getBlas()->frameLastUpdated == currentFrame ||
                 (opacityMicromapManager && opacityMicromapManager->hasNewlyReadyOmm(*inst, instanceManager)) ||
                 bucketKeyChanged) {
@@ -958,6 +966,7 @@ namespace dxvk {
     }
 
     terrain_profile::Scope sceneCpuClassify(terrain_profile::Stage::AccelClassify);
+    BlasInputUse blasInputUse;
     // Allocate the transform buffer
     DxvkBufferCreateInfo info;
     info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
@@ -1036,6 +1045,7 @@ namespace dxvk {
         kenshi_telemetry::add(s_tlasGc, 1u);
         continue;
       }
+      if (leavingOut && kenshi_scene::leftOut(*instance)) continue;
 
       // If the instance has zero mask, do not build BLAS for it: no ray can intersect this instance.
       if (instance->getVkInstance().mask == 0) {
@@ -1206,7 +1216,7 @@ namespace dxvk {
         }
 
         // Track the lifetime and states of the source geometry buffers
-        trackBlasBuildResources(ctx, execBarriers, blasEntry);
+        trackBlasBuildResources(ctx, blasInputUse, blasEntry);
       }
     }
 
@@ -1284,24 +1294,35 @@ namespace dxvk {
           dynamicGeometry.geometry.triangles.transformData.deviceAddress = 0ull;
       }
 
+      // Meshes of the direct scene never change. Build them once, for tracing.
+      const auto& instanceList = uniqueBlasEntry.instances[0]->surface.instancesToObject;
+      const bool fixedMesh = (instanceList != nullptr && kenshi_scene::ownsTransforms(instanceList.get()))
+        || (blasEntry->dynamicBlas != nullptr && (blasEntry->dynamicBlas->buildInfo.flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR) != 0);
+
       VkAccelerationStructureBuildGeometryInfoKHR buildInfo {};
       buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
       buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-      buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | additionalAccelerationStructureFlags();
+      buildInfo.flags = additionalAccelerationStructureFlags() | (fixedMesh ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR);
       buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
       buildInfo.geometryCount = 1;
       buildInfo.pGeometries = blasEntry->buildGeometries.data();
 
+      // Nothing to size or build for a fixed mesh that is already in place.
+      const bool settled = fixedMesh && !forceRebuild && blasEntry->dynamicBlas != nullptr
+        && blasEntry->frameLastUpdated != currentFrame && blasEntry->dynamicBlas->buildInfo.flags == buildInfo.flags;
+
       // Calculate the build sizes for this bucket
       VkAccelerationStructureBuildSizesInfoKHR sizeInfo {};
       sizeInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+      if (!settled)
       m_device->vkd()->vkGetAccelerationStructureBuildSizesKHR(m_device->handle(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                                                &buildInfo, &blasEntry->buildRanges[0].primitiveCount, &sizeInfo);
 
       // Try to reuse our dynamic BLAS if it exists
       Rc<PooledBlas>& selectedBlas = blasEntry->dynamicBlas;
 
-      bool build = forceRebuild || !selectedBlas.ptr() || selectedBlas->accelStructure->info().size != sizeInfo.accelerationStructureSize;
+      bool build = !settled && (forceRebuild || !selectedBlas.ptr() || selectedBlas->accelStructure->info().size != sizeInfo.accelerationStructureSize);
 
       // Validate that the selected blas is compatible with the current build info for update purposes
       bool update = blasEntry->frameLastUpdated == currentFrame;
@@ -1412,7 +1433,14 @@ namespace dxvk {
       m_activeDynamicBlases.push_back(blasEntry->dynamicBlas);
 
       // Track the lifetime and states of the source geometry buffers
-      trackBlasBuildResources(ctx, execBarriers, blasEntry);
+      trackBlasBuildResources(ctx, blasInputUse, blasEntry);
+    }
+
+    // Nothing above records a command, so this still comes before every build.
+    if (blasInputUse.any) {
+      execBarriers.accessMemory(blasInputUse.stages, blasInputUse.access,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT);
+      execBarriers.recordCommands(ctx->getCommandList());
     }
 
     sceneCpuDynamic.finish();
@@ -2065,9 +2093,7 @@ namespace dxvk {
 
     // Dispatch the GPU culling compute shader via PointInstancerSystem
     RtxPointInstancerSystem& system = m_device->getCommon()->metaPointInstancerSystem();
-    const Vector3 cameraPos = cameraManager.getMainCamera().getPosition();
-
-    system.dispatchCulling(ctx, m_vkInstanceBuffer, m_surfaceBuffer, surfaceMaterialBuffer, m_pointInstancerBatches, cameraPos);
+    system.dispatchCulling(ctx, m_vkInstanceBuffer, m_surfaceBuffer, surfaceMaterialBuffer, m_pointInstancerBatches, cameraManager.getMainCamera());
   }
 
   void AccelManager::buildParticleSurfaceMapping(std::vector<uint32_t>& surfaceIndexMapping) {
@@ -2079,7 +2105,10 @@ namespace dxvk {
 
     // Build surface index mapping for particle objects.
     surfaceInfoLists[currIndex].resize(m_reorderedSurfaces.size());
-    std::unordered_map<uint32_t, std::vector<int>> curMaterialHashToSurfaceMap;
+    // With the place of each, so that it need not be worked out again for every lost
+    // surface.
+    struct Candidate { Vector3 center; int surface; };
+    std::unordered_map<uint32_t, std::vector<Candidate>> curMaterialHashToSurfaceMap;
     for (uint32_t surfaceIndex = 0; surfaceIndex < m_reorderedSurfaces.size(); surfaceIndex++) {
       RtInstance& surface = *m_reorderedSurfaces[surfaceIndex];
 
@@ -2097,7 +2126,7 @@ namespace dxvk {
           geometryData.boundingBox.getTransformedCentroid(surface.getTransform()) };
 
         if (surface.getBlas()->buildRanges.size() > 0 && surface.getBlas()->buildGeometries.size() > 0) {
-          curMaterialHashToSurfaceMap[surface.surface.surfaceMaterialIndex].push_back(surfaceIndex);
+          curMaterialHashToSurfaceMap[surface.surface.surfaceMaterialIndex].push_back({ surfaceInfoLists[currIndex][surfaceIndex].worldPosition, int(surfaceIndex) });
         }
       } else {
         surfaceInfoLists[currIndex][surfaceIndex].surfaceMaterialIndex = kSurfaceInvalidSurfaceMaterialIndex;
@@ -2122,25 +2151,16 @@ namespace dxvk {
         continue;
       }
 
-      auto& candidateList = pCandidateList->second;
       float minDistanceSq = FLT_MAX;
       int bestSurfaceID = -1;
 
       // Iterate through the candidate list and find the closest one
-      for (int ithCandidate = 0; ithCandidate < candidateList.size(); ithCandidate++) {
-        int curSurfaceID = candidateList[ithCandidate];
-        RtInstance& surface = *m_reorderedSurfaces[curSurfaceID];
-        if (surface.getBlas()->buildGeometries.size() == 0) {
-          continue;
-        }
-
+      for (const Candidate& candidate : pCandidateList->second) {
         // Calculate bounding box centers' distance
-        const RasterGeometry& geometryData = surface.getBlas()->input.getGeometryData();
-        Vector3 center = geometryData.boundingBox.getTransformedCentroid(surface.getTransform());
-        float distanceSq = lengthSqr(center - lastInfo.worldPosition);
+        const float distanceSq = lengthSqr(candidate.center - lastInfo.worldPosition);
         if (distanceSq < minDistanceSq) {
           minDistanceSq = distanceSq;
-          bestSurfaceID = curSurfaceID;
+          bestSurfaceID = candidate.surface;
         }
       }
 
@@ -2180,6 +2200,9 @@ namespace dxvk {
     return m_kenshiBloodBuffer;
   }
 
+  // Runs of instance copies at least this long are left out of uploads.
+  static constexpr uint32_t kMinimumUploadGap = 64u;
+
   void AccelManager::uploadSurfaceData(Rc<DxvkContext> ctx) {
     terrain_profile::Scope sceneCpuSurfaceUpload(terrain_profile::Stage::AccelSurfaceUpload);
     ScopedCpuProfileZone();
@@ -2215,6 +2238,7 @@ namespace dxvk {
     }
 
     uint32_t maxPreviousSurfaceIndex = 0;
+    bool longRuns = false;
 
     // Write surface data
     std::size_t dataOffset = 0;
@@ -2224,13 +2248,19 @@ namespace dxvk {
     for (uint32_t i = 0; i < m_reorderedSurfaces.size(); ++i) {
       const auto& currentInstance = *m_reorderedSurfaces[i];
       RtSurface& currentSurface = m_reorderedSurfaces[i]->surface;
-      currentSurface.writeKenshiBloodGPUData(kenshiBloodGPUData.data() + i * 8u);
 
       // For PointInstancer entries beyond the first, do nothing.  The GPU culling shader will 
       // patch per-instance transforms and set per-instance customInstanceIndex later.
-      if (currentSurface.instancesToObject != nullptr &&  currentSurface.surfaceIndexOfFirstInstance != SIZE_MAX && i > currentSurface.surfaceIndexOfFirstInstance) {
-        dataOffset += kSurfaceGPUSize;
-      } else {
+      if (const uint32_t copies = pointInstancerCopies(i)) {
+        // Copies carry no blood. Long runs are cleared on the GPU instead.
+        if (copies >= kMinimumUploadGap) longRuns = true;
+        else std::fill_n(kenshiBloodGPUData.data() + i * 8u, copies * 8u, 0u);
+        dataOffset += size_t(copies) * kSurfaceGPUSize;
+        i += copies - 1u;
+        continue;
+      }
+      currentSurface.writeKenshiBloodGPUData(kenshiBloodGPUData.data() + i * 8u);
+      {
         // Split instance geometry need to have their first index offset set in their corresponding surface instances
         currentSurface.firstIndex += m_reorderedSurfacesFirstIndexOffset[i];
         currentSurface.writeGPUData(surfacesGPUData.data(), dataOffset, i);
@@ -2258,8 +2288,13 @@ namespace dxvk {
     assert(dataOffset == surfacesGPUSize);
     assert(surfacesGPUData.size() == surfacesGPUSize);
 
-    ctx->writeToBuffer(m_surfaceBuffer, 0, surfacesGPUData.size(), surfacesGPUData.data());
+    writeSurfaceSlots(ctx, m_surfaceBuffer, surfacesGPUData.data(), kSurfaceGPUSize);
+    if (longRuns) {
+      ctx->clearBuffer(m_kenshiBloodBuffer, 0, kenshiBloodGPUSize, 0u);
+      writeSurfaceSlots(ctx, m_kenshiBloodBuffer, reinterpret_cast<const uint8_t*>(kenshiBloodGPUData.data()), 8u * sizeof(uint32_t));
+    } else {
     ctx->writeToBuffer(m_kenshiBloodBuffer, 0, kenshiBloodGPUSize, kenshiBloodGPUData.data());
+    }
 
     // Allocate and initialize the surface mapping buffer
     surfaceIndexMapping.resize(maxPreviousSurfaceIndex + 1);
@@ -2270,6 +2305,8 @@ namespace dxvk {
     // early setSurfaceIndex path for zero-mask OMM/billboard instances).
     // Also populate the previous-->current frame surface index mapping.
     for (uint32_t surfaceIndex = 0; surfaceIndex < m_reorderedSurfaces.size(); surfaceIndex++) {
+      // Copies share the instance their template already handled.
+      if (const uint32_t copies = pointInstancerCopies(surfaceIndex)) { surfaceIndex += copies - 1u; continue; }
       RtInstance& surface = *m_reorderedSurfaces[surfaceIndex];
 
       if (surface.getSurfaceIndex() == SURFACE_INDEX_INVALID) {
@@ -2278,7 +2315,8 @@ namespace dxvk {
         // For PointInstancers, all instances share a single surface entry
         if (surface.surface.instancesToObject) {
           assert(surfaceIndex == surface.surface.surfaceIndexOfFirstInstance);
-          if (surface.getPreviousSurfaceIndex() != SURFACE_INDEX_INVALID) {
+          // Where some are left out, the first is not the same one in every frame.
+          if (surface.getPreviousSurfaceIndex() != SURFACE_INDEX_INVALID && !kenshi_scene::places(surface.surface.instancesToObject.get())) {
             surfaceIndexMapping[surface.getPreviousSurfaceIndex()] = surfaceIndex;
           }
           surface.setPreviousSurfaceIndex(surfaceIndex);
@@ -2298,20 +2336,23 @@ namespace dxvk {
     }
 
     // Create and upload the primitive id prefix sum buffer
-    auto updatePrefixSumBuffer = [&info, this, ctx](std::vector<uint32_t>& prefixSumList, Rc<DxvkBuffer>& prefixSumBuffer) {
+    auto updatePrefixSumBuffer = [&info, this, ctx](std::vector<uint32_t>& prefixSumList, Rc<DxvkBuffer>& prefixSumBuffer, std::vector<uint32_t>& uploaded) {
       info.size = std::max(prefixSumList.size(), 1llu) * sizeof(prefixSumList[0]);
 
       if (prefixSumBuffer == nullptr || info.size > prefixSumBuffer->info().size) {
         prefixSumBuffer = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXAccelerationStructure, "Prefixsum Buffer");
+        uploaded.clear();
       }
 
-      if (prefixSumList.size() > 0) {
+      // Most frames repeat the previous list, which is long in a dense scene.
+      if (prefixSumList.size() > 0 && prefixSumList != uploaded) {
         ctx->writeToBuffer(prefixSumBuffer, 0, prefixSumList.size() * sizeof(prefixSumList[0]), prefixSumList.data());
+        uploaded = prefixSumList;
       }
     };
 
-    updatePrefixSumBuffer(m_reorderedSurfacesPrimitiveIDPrefixSum, m_primitiveIDPrefixSumBuffer);
-    updatePrefixSumBuffer(m_reorderedSurfacesPrimitiveIDPrefixSumLastFrame, m_primitiveIDPrefixSumBufferLastFrame);
+    updatePrefixSumBuffer(m_reorderedSurfacesPrimitiveIDPrefixSum, m_primitiveIDPrefixSumBuffer, uploadSurfaceDataFuncState.uploadedPrefixSum);
+    updatePrefixSumBuffer(m_reorderedSurfacesPrimitiveIDPrefixSumLastFrame, m_primitiveIDPrefixSumBufferLastFrame, uploadSurfaceDataFuncState.uploadedPrefixSumLastFrame);
 
     // Create and upload the surface mapping buffer
     if (!surfaceIndexMapping.empty()) {
@@ -2448,7 +2489,10 @@ namespace dxvk {
     terrain_profile::Scope sceneCpuBlas(terrain_profile::Stage::AccelBlas);
     ScopedGpuProfileZone(ctx, "buildBLAS");
     // Upload surfaces before opacity micromap generation which reads the surface data on the GPU
+    {
+      ScopedGpuProfileZone(ctx, "Object records");
     uploadSurfaceData(ctx);
+    }
 
     // Clear any stale OMM bindings from cached geometry data.  This must happen
     // unconditionally because buildGeometries are cached across frames and the
@@ -2463,6 +2507,7 @@ namespace dxvk {
     terrain_profile::Scope sceneCpuOmm(terrain_profile::Stage::BlasOmm);
     // Build and bind opacity micromaps
     if (opacityMicromapManager && opacityMicromapManager->isActive()) {
+      ScopedGpuProfileZone(ctx, "Opacity maps");
       opacityMicromapManager->buildOpacityMicromaps(ctx, textures, cameraManager.getLastCameraCutFrameId());
 
       // Bind opacity micromaps
@@ -2525,24 +2570,28 @@ namespace dxvk {
 
     // Build the BLASes
     if (!blasToBuild.empty()) {
+      ScopedGpuProfileZone(ctx, "Moving and new meshes");
       // Now apply the buffer offset to the scratch address we calculated earlier
       for (auto& desc : blasToBuild) {
         desc.scratchData.deviceAddress += m_scratchBuffer->getDeviceAddress();
       }
       assert(blasToBuild.size() == blasRangesToBuild.size());
 
-      // A command-buffer barrier does not create a Windows GPU scheduling
-      // boundary.  Modern DX11 engines can update hundreds of post-VS BLASes in
-      // one frame, and keeping every vkCmdBuildAccelerationStructuresKHR call in
-      // the same queue submission has produced nvlddmkm Event 153 followed by
-      // VK_ERROR_DEVICE_LOST.  Bound both the Vulkan call and the queue
-      // submission, while preserving every BLAS in the scene.
-      // Keep a bounded GPU scheduling unit without turning every small BLAS
-      // into its own queue submission.  Per-BLAS submission caused dozens of
-      // flushes in ordinary Unreal frames and still ended in Event 153.  The
-      // primitive ceiling remains authoritative for expensive builds.
-      static constexpr uint32_t kMaxBlasesPerSubmission = 8u;
-      static constexpr uint64_t kMaxPrimitivesPerSubmission = 64u * 1024u;
+      // A command-buffer barrier does not create a Windows GPU scheduling boundary,
+      // and hundreds of BLAS builds in one queue submission have ended in nvlddmkm
+      // Event 153 and VK_ERROR_DEVICE_LOST. Bound both the Vulkan call and the queue
+      // submission, while preserving every BLAS in the scene. Too small a bound is
+      // slow: every submission waits for the one before, while meshes in one can be
+      // built side by side, as each has its own scratch memory. The limits only
+      // matter for a loading burst.
+      static constexpr uint32_t kMaxBlasesPerSubmission = 4096u;
+      static constexpr uint64_t kMaxPrimitivesPerSubmission = 4u * 1024u * 1024u;
+      for (size_t i = 0; i < blasToBuild.size(); ++i) {
+        auto& work = kenshi_scene::meshWork;
+        ++(blasToBuild[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR ? work.refits : work.builds);
+        if (blasRangesToBuild[i] != nullptr)
+          for (uint32_t g = 0; g < blasToBuild[i].geometryCount; ++g) work.triangles += blasRangesToBuild[i][g].primitiveCount;
+      }
       const uint32_t buildCount = static_cast<uint32_t>(blasToBuild.size());
       std::vector<BlasDestinationOwners> destinationOwners;
       BlasBuildInputs buildInputs;
@@ -2860,7 +2909,9 @@ namespace dxvk {
   void AccelManager::internalBuildTlas(Rc<DxvkContext> ctx, size_t& totalScratchSize) {
     static constexpr const char* names[] = { "TLAS_Opaque", "TLAS_NonOpaque", "TLAS_SSS" };
     ScopedGpuProfileZone(ctx, names[type]);
-    const VkBuildAccelerationStructureFlagsKHR flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | additionalAccelerationStructureFlags();
+    // Rebuilt from scratch every frame, so it never needs update support. With
+    // 90,000 instances both kinds take the same time to build.
+    const VkBuildAccelerationStructureFlagsKHR flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | additionalAccelerationStructureFlags();
 
     const auto& vkd = m_device->vkd();
 
@@ -3011,6 +3062,45 @@ namespace dxvk {
     return true;
   }
 
+  uint32_t AccelManager::pointInstancerCopies(uint32_t slot) const {
+    const RtSurface& surface = m_reorderedSurfaces[slot]->surface;
+    if (surface.instancesToObject == nullptr || surface.surfaceIndexOfFirstInstance == SIZE_MAX || slot <= surface.surfaceIndexOfFirstInstance)
+      return 0u;
+    // The run is shorter than the list if some of it is left out, or if the
+    // index limit was hit. Batches are in the order of their slots, and most
+    // callers go through those in turn.
+    const auto& batches = m_pointInstancerBatches;
+    auto holds = [&](size_t i) { return i < batches.size() && slot >= batches[i].baseSurfaceIndex && slot - batches[i].baseSurfaceIndex < batches[i].instanceCount; };
+    size_t& hint = m_pointInstancerHint;
+    for (size_t n = 0; n < 3 && !holds(hint); ++n) ++hint;
+    if (!holds(hint)) {
+      const auto next = std::upper_bound(batches.begin(), batches.end(), slot, [](uint32_t at, const PointInstancerBatch& b) { return at < b.baseSurfaceIndex; });
+      hint = next != batches.begin() ? size_t(next - batches.begin()) - 1u : 0u;
+      if (!holds(hint)) return 0u;
+    }
+    return batches[hint].baseSurfaceIndex + batches[hint].instanceCount - slot;
+  }
+
+  void AccelManager::writeSurfaceSlots(const Rc<DxvkContext>& ctx, const Rc<DxvkBuffer>& buffer, const uint8_t* data, size_t slotSize) const {
+    // Upload around instance copies, which the culling shader fills in. Short
+    // runs are cheaper to include than to split the upload for.
+    const uint32_t count = uint32_t(m_reorderedSurfaces.size());
+    uint32_t start = 0u;
+    auto flush = [&](uint32_t end) {
+      if (end > start) ctx->writeToBuffer(buffer, start * slotSize, (end - start) * slotSize, data + start * slotSize);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t copies = pointInstancerCopies(i);
+      if (copies == 0u) continue;
+      if (copies >= kMinimumUploadGap) {
+        flush(i);
+        start = i + copies;
+      }
+      i += copies - 1u;
+    }
+    flush(count);
+  }
+
   void AccelManager::addPointInstancerBlas(RtInstance* rtInstance, BlasEntry* blasEntry) {
     // This RtInstance is a PointInstancer — GPU-driven culling path.
     // Reserve N surface slots (one per instance) so each gets its own
@@ -3018,7 +3108,9 @@ namespace dxvk {
     // fully populated on the CPU; the GPU culling shader copies the template
     // surface data and patches per-instance transforms for the rest.
     const auto& transforms = rtInstance->surface.instancesToObject;
-    uint32_t instanceCount = static_cast<uint32_t>(transforms->size());
+    // The direct scene leaves out what cannot be seen.
+    auto places = kenshi_scene::places(transforms.get());
+    uint32_t instanceCount = static_cast<uint32_t>(places ? places->size() : transforms->size());
 
     // Reserve N surface entries — same RtInstance* for each, but each gets
     // a unique surfaceIndex.  The first entry is the "template" that
@@ -3061,6 +3153,7 @@ namespace dxvk {
     // Record batch for GPU dispatch
     PointInstancerBatch batch {};
     batch.transforms = transforms;
+    batch.places = std::move(places);
     batch.objectToWorld = rtInstance->surface.objectToWorld;
     batch.prevObjectToWorld = rtInstance->surface.prevObjectToWorld;
     batch.instanceCount = instanceCount;
@@ -3072,6 +3165,11 @@ namespace dxvk {
     batch.firstIndexInType = firstIndexInType;
     batch.tlasType = primaryType;
     batch.instanceBufferByteOffset = 0; // resolved before dispatch
+    const auto& bounds = blasEntry->input.getGeometryData().boundingBox;
+    if (bounds.isValid()) {
+      batch.boundsCentre = (bounds.minPos + bounds.maxPos) * .5f;
+      batch.boundsRadius = .5f * length(bounds.maxPos - bounds.minPos);
+    }
     m_pointInstancerBatches.push_back(batch);
 
     // Also reserve SSS TLAS slots if needed

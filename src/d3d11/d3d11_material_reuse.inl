@@ -182,8 +182,13 @@ namespace material_reuse {
       for (const auto& v : s.om.renderTargetViews) if (v.ptr()) targets.emplace_back(v.ptr());
     }
   };
+  // Draws come once per frame in much the same order, so a cache that drops its oldest entry misses nearly every
+  // lookup once it is slightly too small. This is enough for a crowded city. Above kUsual, entries go after 120
+  // unused frames instead of 600: each holds on to its textures.
+  static constexpr size_t kRoom = 4096, kUsual = 512;
   struct Cache {
     std::unordered_map<uint64_t, Entry> entries;
+    uint32_t swept = 0;
     const void* owner = nullptr;
     uint64_t epoch = 0;
     uint32_t frame = 0, frames = 0, remaining = 0;
@@ -233,10 +238,12 @@ namespace material_reuse {
       c.entries.clear(); c.owner = owner; c.epoch = epoch; c.accessSerial = 0;
       layouts.clear(); layoutSerial = 0;
     }
-    if (c.frame != frame) {
+    c.frame = frame;
+    if (frame - c.swept >= 30u) {
+      c.swept = frame;
+      const uint32_t kept = c.entries.size() > kUsual ? 120u : 600u;
       for (auto i = c.entries.begin(); i != c.entries.end(); )
-        if (frame - i->second.lastUsed > 600) i = c.entries.erase(i); else ++i;
-      c.frame = frame;
+        if (frame - i->second.lastUsed > kept) i = c.entries.erase(i); else ++i;
     }
     ++c.considered;
     // V859: with Fast Cache Keys the key buffer is per-thread and keeps its capacity across draws.
@@ -270,7 +277,7 @@ namespace material_reuse {
     Entry e; e.key = std::move(key); e.lastUsed = frame; e.lastAccess = ++c.accessSerial;
     { RecordScope record(e.registrations); original(material); }
     e.material = material; e.retain(state);
-    if (it == c.entries.end() && c.entries.size() >= 512) {
+    if (it == c.entries.end() && c.entries.size() >= kRoom) {
       // Recency within a frame matters too: don't displace a just-used draw.
       auto oldest = c.entries.begin();
       for (auto i = c.entries.begin(); i != c.entries.end(); ++i)

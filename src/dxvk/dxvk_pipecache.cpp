@@ -21,6 +21,36 @@ namespace dxvk {
       / "rtx-remix" / "cache" / (env::getExeBaseName() + ".vk-pipeline-cache");
   }
 
+  // Which build wrote the file. The driver never drops a pipeline from it, so
+  // every build adds its own set. Past 2 GiB the file is no longer read and
+  // everything is compiled again.
+  static std::filesystem::path pipelineCacheBuildPath() {
+    return pipelineCacheFilePath().concat(".build");
+  }
+
+  static std::string pipelineCacheBuild() {
+    HMODULE module = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&pipelineCacheFilePath), &module))
+      return "unknown";
+    const auto* base = reinterpret_cast<const uint8_t*>(module);
+    const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return str::format(header->FileHeader.TimeDateStamp, "-", header->OptionalHeader.SizeOfImage);
+  }
+
+  static void signPipelineCache() {
+    std::ofstream(pipelineCacheBuildPath(), std::ios::trunc) << pipelineCacheBuild() << std::endl;
+  }
+
+  // How much is worth reading: all of what this build wrote. From another build
+  // only while it is not mostly older ones. One build takes about SETSIZE.
+  static uintmax_t pipelineCacheLimit() {
+    std::ifstream input(pipelineCacheBuildPath());
+    std::string build;
+    std::getline(input, build);
+    return build == pipelineCacheBuild() ? 4096ull << 20 : 1280ull << 20;
+  }
+
   DxvkPipelineCache::DxvkPipelineCache(
     const Rc<vk::DeviceFn>& vkd)
   : m_vkd(vkd) {
@@ -33,7 +63,7 @@ namespace dxvk {
       std::error_code fileError;
       const std::filesystem::path path = pipelineCacheFilePath();
       const uintmax_t fileSize = std::filesystem::file_size(path, fileError);
-      if (!fileError && fileSize > 32u && fileSize <= (2048ull << 20)) {
+      if (!fileError && fileSize > 32u && fileSize <= pipelineCacheLimit()) {
         initialData.resize(static_cast<size_t>(fileSize));
         std::ifstream input(path, std::ios::in | std::ios::binary);
         input.read(initialData.data(),
@@ -117,8 +147,10 @@ namespace dxvk {
           break;
         offset += bytes;
       }
-      if (offset == data.size() && existing.peek() == std::char_traits<char>::eof())
+      if (offset == data.size() && existing.peek() == std::char_traits<char>::eof()) {
+        signPipelineCache();
         return;
+      }
     }
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
@@ -154,6 +186,7 @@ namespace dxvk {
     }
 
     m_lastSavedSize = dataSize;
+    signPipelineCache();
     KENSHI_DIAGNOSTIC_INFO(str::format("[pipeline-cache-v664] savedBytes=", dataSize));
   }
 

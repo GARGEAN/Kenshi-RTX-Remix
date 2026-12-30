@@ -643,8 +643,8 @@ struct RaytraceArgs {
   // Append-only scalar layout, shared by CPU and GPU.
   uint shadowTerminatorEnableOffset;
   uint shadowTerminatorSoften;
-  float shadowTerminatorMaxArea;
-  float shadowTerminatorMaxLength;
+  float shadowTerminatorAngle; // angle limits in radians, in place of the area and length limits
+  float shadowTerminatorGroundAngle;
 
   // V826: append-only scalar layout for the optional spatial biome lookup.
   uint kenshiBiomeMapTextureIndex;
@@ -668,6 +668,29 @@ struct RaytraceArgs {
   float kenshiTerrainAbsorbance5;
   float kenshiTerrainAbsorbance6;
   float kenshiTerrainAbsorbance7;
+
+  // Append-only. Camera and bounce rays test cutouts while travelling
+  // instead of stopping at each one; see cutout_traversal.slangh.
+  uint kenshiCutoutTraversal;
+
+  // Append-only. Soft light sees the outlines of leaves as coarsely as
+  // the opacity maps have them; see coarseCutoutRayFlags.
+  uint kenshiCoarseCutouts;
+
+  // Append-only. How camera rays blend dust, smoke and fire, see
+  // kenshi_particles.slangh. 0 the plain blending, 1 in layers, 2 in layers
+  // with the plain blending's colours.
+  uint kenshiParticleLayers;
+
+  // Append-only. How much shape puffs of dust get, see
+  // kenshiDustDefinition. 0 is the game's own low contrast.
+  float kenshiDustDefinition;
+  // Append-only. Scales the distance over which the ground fades to one
+  // colour. 1 is the game's own, smaller keeps its detail for longer.
+  float kenshiGroundFade;
+  // Append-only. The least light that dust receives, so that it does not
+  // turn black without the sun. The game never makes it darker than that either.
+  float kenshiDustFloor;
 
   // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
   // NOTE: bool does not work in debug builds, use uint instead.

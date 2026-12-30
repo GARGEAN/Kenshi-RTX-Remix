@@ -28,6 +28,7 @@ static bool initialize() {
       || !kenshi_executable::matches(exe, gameProfile->originUpdate, gameProfile->originPrefix)
       || std::memcmp(exe + gameProfile->originSetter, setterCall, sizeof(setterCall))) {
     unsupported = true;
+    kenshi_direct::unknownGame.store(true, std::memory_order_relaxed);
     Logger::warn("[KenshiOrigin] native signature mismatch; original cut policy retained");
     return false;
   }

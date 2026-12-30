@@ -30,7 +30,13 @@ namespace opaque_preparation {
     k.add(m.getSampler().ptr());
     k.add(m.hasConstantAlbedo); vectorKey(k, Vector3(m.constantAlbedo.x, m.constantAlbedo.y, m.constantAlbedo.z));
     k.add(m.kenshiGlossMult); k.add(m.dx11Material.Power);
+    k.add(kenshi_weapons::weaponsOn()); k.add(kenshi_weapons::armourOn()); k.add(kenshi_weapons::serialOf(m));
     return k;
+  }
+  static OpaqueMaterialData convert(const LegacyMaterialData& m) {
+    auto material = m.as<OpaqueMaterialData>();
+    kenshi_weapons::apply(m, material);
+    return material;
   }
   static bool sameOutput(const OpaqueMaterialData& a, const OpaqueMaterialData& b) {
     bool equal = a.getHash() == b.getHash() && a.getSamplerOverride() == b.getSamplerOverride()
@@ -152,7 +158,7 @@ namespace opaque_preparation {
       terrain_profile::count(terrain_profile::OpaquePreparationHit);
       if (kenshi_telemetry::enabled() && terrain_profile::cityVerifyRemaining) {
         --terrain_profile::cityVerifyRemaining; ++terrain_profile::cityVerified;
-        const auto reference = m.as<OpaqueMaterialData>();
+        const auto reference = convert(m);
         if (!sameOutput(reference, it->second.material)) {
           ++terrain_profile::cityMismatches; c.enabled = false; c.clear();
           Logger::err("[CityPreparation V715] opaque mismatch; original conversion restored");
@@ -162,7 +168,7 @@ namespace opaque_preparation {
       return it->second.material;
     }
     terrain_profile::count(terrain_profile::OpaquePreparationMiss);
-    auto material = m.as<OpaqueMaterialData>();
+    auto material = convert(m);
     if (c.enabled) {
       // Preserve the numeric maintenance slot when replacing a hash collision.
       auto existing = c.entries.find(h);

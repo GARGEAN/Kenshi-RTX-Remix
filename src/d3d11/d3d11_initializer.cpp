@@ -314,6 +314,10 @@ namespace dxvk {
   void D3D11Initializer::InitDeviceLocalBuffer(
           D3D11Buffer*                pBuffer,
     const D3D11_SUBRESOURCE_DATA*     pInitialData) {
+    // A clear recorded here would run after what the game writes in place.
+    if (pBuffer->InitInPlace(pInitialData != nullptr ? pInitialData->pSysMem : nullptr))
+      return;
+
     std::lock_guard<dxvk::mutex> lock(m_mutex);
 
     DxvkBufferSlice bufferSlice = pBuffer->GetBufferSlice();

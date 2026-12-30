@@ -80,7 +80,7 @@ namespace prepared_terrain_detail {
   struct Cache {
     const void* owner = nullptr;
     uint64_t epoch = 0;
-    uint32_t frame = 0, windows = 0;
+    uint32_t frame = 0, windows = 0, swept = 0;
     uint64_t considered = 0, hits = 0, misses = 0, seeds = 0, fallback = 0;
     uint64_t verified = 0, mismatch = 0;
     uint64_t materialHits = 0, materialSeeds = 0, movingDraws = 0, movingHits = 0, movingMaterialHits = 0;
@@ -117,14 +117,30 @@ namespace prepared_terrain_detail {
     cache.entries.clear();
     Logger::err(message);
   }
+  // True if a mesh was drawn with the same input in a recent earlier frame. The key holds the rotation, so a weapon
+  // on a moving character has a new one every frame, and keeping those would only fill the cache. A place is not
+  // taken from a key of the last two frames, or two could go on displacing each other.
+  static bool seenBefore(uint64_t key, uint32_t frame) {
+    struct Seen { uint64_t key = 0; uint32_t frame = 0; };
+    static thread_local std::vector<Seen> seen(8192);
+    Seen& s = seen[key & 8191u];
+    if (s.key == key && frame - s.frame <= 120u)
+      return frame != s.frame;
+    if (s.key == key || frame - s.frame > 2u)
+      s = { key, frame };
+    return false;
+  }
   // Frees room for a new entry: first everything unused for 120 frames (lookups refuse them anyway), then, if the
-  // cache is still full, an arbitrary entry.
+  // cache is still full, an arbitrary entry. Looks through all entries at most once in 30 frames.
   static void makeRoom(Cache& c, uint32_t frame) {
     constexpr size_t kCapacity = 4096u;
     if (c.entries.size() < kCapacity)
       return;
+    if (frame - c.swept >= 30u) {
+      c.swept = frame;
     for (auto i = c.entries.begin(); i != c.entries.end();)
       i = frame - i->second.lastUsed > 120u ? c.entries.erase(i) : std::next(i);
+    }
     if (c.entries.size() >= kCapacity)
       c.entries.erase(c.entries.begin());
   }

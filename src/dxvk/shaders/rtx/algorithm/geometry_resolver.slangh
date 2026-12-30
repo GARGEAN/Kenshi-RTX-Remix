@@ -37,6 +37,7 @@
 #include "rtx/concept/light/light.slangh"
 #include "rtx/algorithm/resolve.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
+#include "rtx/algorithm/shadow_terminator.slangh"
 #include "rtx/pass/atmosphere/atmosphere_common.slangh"
 #include "rtx/pass/atmosphere/atmosphere_sky.slangh"
 #include "rtx/pass/post_fx/post_fx_motion_blur_geometry_flags.slangh"
@@ -105,6 +106,7 @@ GeometryResolverState geometryResolverStateCreateEmpty(u16vec2 pixelCoordinate)
   geometryResolverState.rayMask = uint8_t(0x0);
   geometryResolverState.portalSpace = PORTAL_SPACE_NONE;
   geometryResolverState.isViewModelSurface = false;
+  geometryResolverState.isCutOpenSurface = false;
   geometryResolverState.accumulatedRotation = getIdentityQuaternion();
 
   geometryResolverState.continueResolving = true;
@@ -384,7 +386,8 @@ void geometryResolverOutputSurface<
   {
     if (PRIMARY_SURFACE || SELECTED_INTEGRATION_SURFACE)
     {
-      SharedTerminatorFix[pixelCoordinate] = surfaceInteraction.shadowTerminatorOffset;
+      const float terminatorScale = shadowTerminatorScale(surfaceInteraction, rayInteraction.surfaceIndex);
+      SharedTerminatorFix[pixelCoordinate] = vec2(terminatorScale * surfaceInteraction.shadowTerminatorOffset, surfaceInteraction.shadowTerminatorReach);
     }
   }
 
@@ -1838,6 +1841,20 @@ void geometryResolverVertex(
     emissiveRadiance -= particleEmissive;
   }
 
+#ifdef KENSHI_PARTICLE_LAYERS
+  // The composite pass dims the fog behind the dust, see kenshi_dust.slangh.
+  if (GBUFFER_FEATURE_PARTICLE_LAYER && cb.outputParticleLayer && kenshiDustSeen.x < 1.0f)
+  {
+    // This ray may have been resumed behind a clipped surface or glass.
+    const vec2 before = kenshiDustUnpack(ParticleBuffer[geometryResolverState.pixelCoordinate].w);
+    const float through = before.x * kenshiDustSeen.x;
+    const float here = geometryResolverState.accumulatedHitDistance + kenshiDustSeen.y;
+    const float distance = lerp(here, before.y, saturate((1.0f - before.x) / max(1.0f - through, 1e-6f)));
+    ParticleBuffer[geometryResolverState.pixelCoordinate].w = kenshiDustPack(through, distance);
+  }
+  kenshiDustSeen = vec2(1.0f, 0.0f);
+#endif
+
   bool isUnorderedEmissive = any(emissiveRadiance > 0.0f);
 
   // Accumulate Segment Hit Distance
@@ -2088,6 +2105,7 @@ void geometryResolverVertex(
   {
     geometryResolverState.isViewModelSurface = true;
   }
+  geometryResolverState.isCutOpenSurface = surface.kenshiCutOpen;
 
   const bool writeFirstHitForPSRPrepare =
 #if GBUFFER_FEATURE_INLINE_PSR_SAMPLING
@@ -2798,6 +2816,7 @@ void geometryPSRResolverVertex(
   {
     geometryPSRResolverState.isViewModelSurface = true;
   }
+  geometryPSRResolverState.isCutOpenSurface = surface.kenshiCutOpen;
 
   // Replace DLSS-RR motion vectors for transparent objects if screen-space refraction error is not too large.
   // This means that we replace the motion vectors (and depth + normals) until error is too large, giving us the
@@ -2888,9 +2907,16 @@ void preprocessPrimaryRayState(inout Ray originalCameraRay, inout GeometryResolv
   geometryResolverState.rayMask = rayMask;
 }
 
-uint8_t primaryRayMaskToObjectMask(uint8_t rayMask, bool isViewModel)
+// Parts of hidden floors have the player model's bit, see SeenBy in
+// rtx_kenshi_scene.h. A shell that is cut open is marked by that bit without
+// the virtual one, see indirectObjectMask.
+uint8_t primaryRayMaskToObjectMask(uint8_t rayMask, bool isViewModel, bool isCutOpen = false)
 {
-  if (isViewModel)
+  if (isCutOpen)
+  {
+    rayMask = (rayMask & ~OBJECT_MASK_ALL_DYNAMIC) | OBJECT_MASK_PLAYER_MODEL;
+  }
+  else if (isViewModel)
   {
     rayMask &= ~OBJECT_MASK_ALL_PLAYER_MODEL;
   }
@@ -2938,7 +2964,7 @@ void geometryPSRResolver(inout GeometryPSRResolverState psrResolverState) {
     EmptyExtraArgs extraArgs;
     // Note: Count back facing hits when inside a medium to not skip surfaces to exit transmission on.
     uint flags = psrResolverState.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-    flags |= RAY_FLAG_FORCE_OPAQUE;
+    flags |= cutoutRayFlags();
 
     RESOLVE_RAY_TRACE(
       extraArgs, secondaryRay, flags, GBUFFER_SBT_OFFSET_STANDARD,
@@ -3001,6 +3027,8 @@ void geometryResolverInteriorClip(Ray ray, uint flags, inout GeometryResolverSta
       // surface interaction is built per candidate.
       if (candidateSurface.isClipPlaneEnabled
        && isSurfaceClippedAt(candidateSurface, queryRay.origin + queryRay.direction * candidateInfo.hitDistance))
+        continue;
+      if (cutoutIsOpen(candidateInfo, queryRay.origin, queryRay.direction, payload.coneRadius, payload.cutoutSpreadAngle))
           continue;
       // Unordered candidate enumeration: commit, but keep looking for nearer
       // hits. Material opacity is still evaluated by geometryResolverVertex.
@@ -3098,7 +3126,7 @@ void geometryResolver(ivec2 pixelCoordinate) {
   }
   if (GBUFFER_FEATURE_PARTICLE_LAYER && cb.outputParticleLayer)
   {
-    ParticleBuffer[pixelCoordinate] = vec4(0,0,0,1);
+    ParticleBuffer[pixelCoordinate] = vec4(0,0,0,kenshiDustPack(1.0f, 1.0f));
   }
 
 #ifndef GBUFFER_PSR
@@ -3117,7 +3145,7 @@ void geometryResolver(ivec2 pixelCoordinate) {
 
     // If starting inside a medium, need to include back faces to detect an exit.
     uint flags = geometryResolverState.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-    flags |= RAY_FLAG_FORCE_OPAQUE;
+    flags |= cutoutRayFlags();
 
     // Raytrace
 
@@ -3186,7 +3214,7 @@ void geometryResolver(ivec2 pixelCoordinate) {
   geometryFlags.secondarySurfaceMask = secondarySurfaceMask;
   geometryFlags.isViewModel = geometryResolverState.isViewModelSurface;
   geometryFlags.portalSpace = geometryResolverState.portalSpace;
-  geometryFlags.objectMask = primaryRayMaskToObjectMask(geometryResolverState.rayMask, geometryResolverState.isViewModelSurface);
+  geometryFlags.objectMask = primaryRayMaskToObjectMask(geometryResolverState.rayMask, geometryResolverState.isViewModelSurface, geometryResolverState.isCutOpenSurface);
   // Note: Set by direct lighting integrator later, hardcoded to false here.
   geometryFlags.insideMedium = false;
   geometryFlags.firstSampledLobeIsSpecular = false;
@@ -3384,7 +3412,9 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
     false>(
     resolveModeSeparateUnorderedApproximations | resolveModeDecalMaterialBlending,
     unorderedResolveRay,
-    convertPrimaryRayMaskToUnordered(rayMask, OBJECT_MASK_ALL_UNORDERED),
+    // Every decal has this mask, dust and fire do not. Walking through all of
+    // those only to skip them is expensive.
+    convertPrimaryRayMaskToUnordered(rayMask, OBJECT_MASK_UNORDERED_ALL_BLENDED),
     geometryFlags.portalSpace,
     false,
     u16vec2(pixelCoordinate),
@@ -3537,6 +3567,7 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   surfaceInteraction.position = minimalSurfaceInteraction.position;
   surfaceInteraction.positionError = minimalSurfaceInteraction.positionError;
   surfaceInteraction.shadowTerminatorOffset = minimalSurfaceInteraction.shadowTerminatorOffset;
+  surfaceInteraction.shadowTerminatorReach = minimalSurfaceInteraction.shadowTerminatorReach;
   surfaceInteraction.geometryNormal = minimalSurfaceInteraction.geometryNormal;
   surfaceInteraction.geometryTangent = minimalSurfaceInteraction.geometryTangent;
   surfaceInteraction.geometryBitangent = minimalSurfaceInteraction.geometryBitangent;
@@ -3746,6 +3777,7 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate) {
   geometryPSRResolverState.continueResolving = true;
   geometryPSRResolverState.continuePSRResolving = true;
   geometryPSRResolverState.isViewModelSurface = false;
+  geometryPSRResolverState.isCutOpenSurface = false;
   geometryPSRResolverState.decalEncountered = false;
   geometryPSRResolverState.isTransmissionPSR = push.isTransmissionPSR;
   geometryPSRResolverState.pomOpaqueSurfaceEncountered = false;
@@ -3790,6 +3822,10 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate) {
     geometryPSRResolverState.rayMask |= OBJECT_MASK_ALL_PLAYER_MODEL;
   }
 
+  // Windows of Kenshi's buildings, which let light pass, are still there in
+  // mirrors, water and behind glass. The game has no view model.
+  geometryPSRResolverState.rayMask |= OBJECT_MASK_VIEWMODEL;
+
   if (geometryPSRResolverState.primarySurface)
   {
     geometryPSRResolverState.accumulatedHitDistance = PrimaryHitDistance[pixelCoordinate];
@@ -3820,7 +3856,7 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate) {
     geometryFlags.isViewModel = geometryPSRResolverState.isViewModelSurface;
     geometryFlags.portalSpace = geometryPSRResolverState.portalSpace;
     geometryFlags.pomOpaqueSurfaceEncountered = geometryPSRResolverState.pomOpaqueSurfaceEncountered;
-    geometryFlags.objectMask = primaryRayMaskToObjectMask(geometryPSRResolverState.rayMask, geometryPSRResolverState.isViewModelSurface);
+    geometryFlags.objectMask = primaryRayMaskToObjectMask(geometryPSRResolverState.rayMask, geometryPSRResolverState.isViewModelSurface, geometryPSRResolverState.isCutOpenSurface);
 
     geometryFlagsWriteToGBuffer(geometryFlags, pixelCoordinate, SharedFlags);
   }

@@ -21,7 +21,8 @@ VisibilityResult evalVolumeNEEVisibility(
   // objects, and ray portals. This excludes ViewModel geometry. Translucent objects are disabled by
   // default because evaluating their material transmittance increases visibility ray cost.
   const bool enableTranslucentShadows = cb.volumeArgs.enableTranslucentShadows != 0;
-  uint8_t rayMask = OBJECT_MASK_OPAQUE | OBJECT_MASK_ALPHA_BLEND;
+  // And the hidden floors of Kenshi's buildings, which only keep light out.
+  uint8_t rayMask = OBJECT_MASK_OPAQUE | OBJECT_MASK_ALPHA_BLEND | OBJECT_MASK_PLAYER_MODEL;
   rayMask |= enableTranslucentShadows ? OBJECT_MASK_TRANSLUCENT : 0;
 
   // Note: Culling disabled via visibilityModeDisableCulling to avoid light leaking through geometry as this is especially
@@ -29,10 +30,10 @@ VisibilityResult evalVolumeNEEVisibility(
   // due to this due single sided decal-like objects causing issues in some cases.
   if (enableTranslucentShadows)
   {
-    return traceVisibilityRay<visibilityModeDisableCulling | visibilityModeEnableTranslucentMaterials>(
+    return traceVisibilityRay<visibilityModeDisableCulling | visibilityModeCoarseCutouts | visibilityModeEnableTranslucentMaterials>(
       visibilityRay, rayMask, sampledTransportPortalIndex, portalSpace);
   }
 
-  return traceVisibilityRay<visibilityModeDisableCulling>(
+  return traceVisibilityRay<visibilityModeDisableCulling | visibilityModeCoarseCutouts>(
     visibilityRay, rayMask, sampledTransportPortalIndex, portalSpace);
 }

@@ -585,6 +585,9 @@ struct MinimalSurfaceInteraction
   vec3 geometryTangent = 0.f;
   vec3 geometryBitangent = 0.f;
   float shadowTerminatorOffset = 0.f;
+  // A hit of the same surface within this distance counts as the surface hiding itself.
+  float shadowTerminatorReach = 0.f;
+  uint shadowTerminatorSurfaceIndex = 0x001FFFFFu; // SURFACE_INDEX_INVALID
 
   // Surfaces created from gbuffer may not be valid (i.e. if this pixel was a ray miss)
   property bool isValid
@@ -595,6 +598,8 @@ struct MinimalSurfaceInteraction
 
 struct SurfaceInteraction : MinimalSurfaceInteraction
 {
+  // Cosine of the widest angle between the triangle and its vertex normals.
+  float shadowTerminatorCos = 1.f;
   vec3 motion = 0..xxx;
   vec2 textureCoordinates = 0..xx;
   vec2 textureGradientX = 0..xx;

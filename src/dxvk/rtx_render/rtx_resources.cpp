@@ -469,7 +469,7 @@ namespace dxvk {
     if (RtxOptions::ShadowTerminator::enableOffset()) {
       for (auto& terminatorResource : m_raytracingOutput.m_sharedTerminatorFix) {
         if (!terminatorResource.isValid() || terminatorResource.image->info().extent != m_downscaledExtent) {
-          terminatorResource = createImageResource(ctx, "shadow terminator fix", m_downscaledExtent, VK_FORMAT_R16_SFLOAT);
+          terminatorResource = createImageResource(ctx, "shadow terminator fix", m_downscaledExtent, VK_FORMAT_R16G16_SFLOAT);
         }
         assert(terminatorResource.isValid());
         if (resetHistory && terminatorResource.isValid()) {

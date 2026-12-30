@@ -22,6 +22,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "../dxvk_format.h"
@@ -75,6 +76,9 @@ namespace dxvk {
     uint32_t firstIndexInType;                     // Index of first placeholder within its TLAS type array
     uint32_t tlasType;                             // Tlas::Type (Opaque, Unordered, SSS)
     uint32_t instanceBufferByteOffset;             // Absolute byte offset in m_vkInstanceBuffer (resolved before dispatch)
+    Vector3 boundsCentre { 0.f };                  // Of the mesh, in object space
+    float boundsRadius = 0.f;                      // 0 if not known
+    std::shared_ptr<const std::vector<uint32_t>> places; // Which of the transforms are drawn. Null for all of them
   };
 
   class RtxPointInstancerSystem : public CommonDeviceObject {
@@ -97,12 +101,20 @@ namespace dxvk {
                          const Rc<DxvkBuffer>& surfaceBuffer,
                          const Rc<DxvkBuffer>& surfaceMaterialBuffer,
                          const std::vector<PointInstancerBatch>& batches,
-                         const Vector3& cameraPosition);
+                         const RtCamera& camera);
 
     /**
       * Displays ImGui settings for the point instancer culling system.
       */
     static void showImguiSettings();
+
+    // The sides of the view, pointing inwards, and how many output pixels one unit
+    // covers at distance one. What is out of view is decided with these. Both this and
+    // the rule in the shader follow the elevation of the sun, in radians.
+    static float shadowReach(float sun) {
+      return sun > 0.f ? std::clamp(1.f + 2.5f / std::tan(std::min(sun, 1.5f)), 9.f, 40.f) : 9.f;
+    }
+    static float viewSides(const RtCamera& camera, const VkExtent3D& output, std::array<Vector4, 4>& sides);
 
     // -- Accessors for culling parameters (used by AccelManager) --
 
@@ -145,6 +157,20 @@ namespace dxvk {
     // -- GPU resources ------------------------------------------------------
 
     Rc<DxvkBuffer> m_cb;            // Per-dispatch constant buffer
+    Rc<DxvkBuffer> m_batchesGpu;    // One PointInstancerBatchArgs per batch
+    Rc<DxvkBuffer> m_placesGpu;     // The places of all batches that do not draw all of their transforms
+    std::vector<std::shared_ptr<const std::vector<uint32_t>>> m_places; // as they are there
+
+    // Input transforms stay on the GPU until their list is replaced. Holding
+    // the list keeps its address from being reused by a different one.
+    struct Uploaded {
+      std::shared_ptr<const std::vector<Matrix4>> transforms;
+      uint32_t first = 0;
+      uint32_t lastUsed = 0;
+    };
     Rc<DxvkBuffer> m_transformsGpu; // Reused upload buffer for input transforms
+    std::unordered_map<const void*, Uploaded> m_uploaded;
+    uint32_t m_transformsUsed = 0;
+    uint32_t m_dispatch = 0;
   };
 }

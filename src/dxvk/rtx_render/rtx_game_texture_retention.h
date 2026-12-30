@@ -47,18 +47,26 @@ public:
 
 // Normal indices occupy float payload bits; do not convert them numerically.
 template<typename Args, typename Fn>
-void forEachKenshiTerrainTexture(const Args& args, Fn&& fn) {
+void forEachKenshiTerrainTextureUse(const Args& args, Fn&& fn) {
   if (!args.set) return;
-  fn(args.layerTexture0); fn(args.layerTexture1); fn(args.layerTexture2);
-  fn(args.layerTexture3); fn(args.layerTexture4); fn(args.layerTexture5);
-  fn(args.overlayTexture);
+  const uint32_t layers[] = {args.layerTexture0, args.layerTexture1, args.layerTexture2,
+                             args.layerTexture3, args.layerTexture4, args.layerTexture5};
   const float packed[] = {args.slopeMin.z, args.slopeMin.w, args.slopeMax.z};
-  for (const float& value : packed) {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    fn(bits & 0xffffu); fn(bits >> 16u);
+  for (uint32_t i = 0; i < 6; ++i) {
+    // The upper half is the stamp, not part of the index.
+    const uint16_t stamp = uint16_t(layers[i] >> 16u);
+    fn(layers[i] & 0xffffu, stamp);
+    uint32_t normals;
+    std::memcpy(&normals, &packed[i / 2], sizeof(normals));
+    fn(i & 1u ? normals >> 16u : normals & 0xffffu, stamp);
   }
-  if (args.blendMask) fn(args.blendTexture);
+  fn(args.overlayTexture, uint16_t(0xffffu));
+  if (args.blendMask) fn(args.blendTexture, uint16_t(0xffffu));
+}
+
+template<typename Args, typename Fn>
+void forEachKenshiTerrainTexture(const Args& args, Fn&& fn) {
+  forEachKenshiTerrainTextureUse(args, [&](uint32_t index, uint16_t) { fn(index); });
 }
 
 } // namespace dxvk

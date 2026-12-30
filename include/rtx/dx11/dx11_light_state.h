@@ -60,6 +60,10 @@ struct Dx11LightDesc {
   // at. Brightness already reaches Remix through Range; rendering never reads it.
   float KenshiPower = 0.0f;
 
+  // The light's own identity when it comes from Kenshi's light list; 0 for a drawn light volume, which is
+  // identified by its position.
+  uint64_t KenshiId = 0;
+
   bool Enabled       = true;
 };
 
